@@ -9,13 +9,32 @@ from db.models import PredictionReview, SignalOutcome
 from db.session import SessionLocal
 from engine.confluence import ACTION_BUY, ACTION_SELL
 from engine.data import get_data
-from ml.labels import OUTCOME_EXPIRED, evaluate_tp_sl_path, outcome_to_meta_label
+from ml.labels import (
+    OUTCOME_EXPIRED,
+    OUTCOME_SL,
+    OUTCOME_SL_BEFORE_TP,
+    OUTCOME_TIME_OUT,
+    OUTCOME_TP,
+    OUTCOME_TP_BEFORE_SL,
+    evaluate_triple_barrier,
+    outcome_to_meta_label,
+)
 from services.prediction_review import parse_horizon
 from utils.logger import get_logger
 
 log = get_logger("services.signal_outcome")
 
 TRADE_ACTIONS = frozenset({ACTION_BUY, ACTION_SELL, "BUY", "SELL", "BUY_BIAS", "SELL_BIAS"})
+
+
+def _legacy_outcome_name(outcome: str) -> str:
+    if outcome == OUTCOME_TP:
+        return OUTCOME_TP_BEFORE_SL
+    if outcome == OUTCOME_SL:
+        return OUTCOME_SL_BEFORE_TP
+    if outcome == OUTCOME_TIME_OUT:
+        return OUTCOME_EXPIRED
+    return outcome
 
 
 def _direction_from_review(row: PredictionReview) -> str | None:
@@ -66,15 +85,37 @@ def verify_prediction_outcome(review_id: int) -> SignalOutcome | None:
         entry = float(row.entry_price or 0)
         tp = row.target_price
         sl = row.invalidation_price
-        outcome, mfe, mae = evaluate_tp_sl_path(
+        try:
+            from config.trade_profile import get_profile
+            profile = get_profile(row.trading_style or row.horizon or "intraday")
+            spread = profile.spread_pips_default * (
+                0.01 if str(row.symbol).upper().endswith("JPY") else 0.0001
+            )
+            slip = profile.slippage_pips_default * (
+                0.01 if str(row.symbol).upper().endswith("JPY") else 0.0001
+            )
+            max_hold = float(profile.time_stop_hours)
+        except Exception:
+            spread, slip, max_hold = 0.0, 0.0, float(horizon_hours)
+
+        barrier = evaluate_triple_barrier(
             window,
             direction=direction,
             entry=entry,
             tp=float(tp) if tp else None,
             sl=float(sl) if sl else None,
+            max_hold_hours=max_hold,
+            spread=spread,
+            slippage=slip,
+            entry_time=predicted_at,
         )
+        outcome = _legacy_outcome_name(barrier["outcome"])
+        mfe = barrier["mfe"]
+        mae = barrier["mae"]
+        meta_label = barrier.get("meta_label")
+        if meta_label is None:
+            meta_label = outcome_to_meta_label(outcome)
 
-        meta_label = outcome_to_meta_label(outcome)
         so = SignalOutcome(
             prediction_id=row.id,
             rule_direction=direction,

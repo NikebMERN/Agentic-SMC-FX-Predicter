@@ -486,6 +486,32 @@ def _stop_and_target(analysis: dict, direction: str, decimals: int) -> dict:
         stop_basis = "structure_beyond_risk_limit"
     stop = price - stop_dist if bullish else price + stop_dist
 
+    # Intraday profile: also cap SL by N× structure ATR (M15 when provided).
+    # Only when analysis explicitly opts into the intraday profile (avoids
+    # changing structure-level unit tests that omit trading_style).
+    style = analysis.get("trading_style")
+    try:
+        from config.trade_profile import get_profile
+        from engine.intraday_gates import structure_atr_for_profile
+        profile = get_profile(style or "intraday")
+        struct_atr = structure_atr_for_profile(analysis, profile)
+        if style == "intraday" and struct_atr > 0:
+            atr_cap = profile.max_sl_atr_mult * struct_atr
+            if stop_dist > atr_cap:
+                stop_dist = atr_cap
+                stop = price - stop_dist if bullish else price + stop_dist
+                stop_basis = "structure_atr_cap"
+                stop_exceeds_cap = True
+            # Prefer ATR-bounded liquidity window for TP search
+            tp_cap = min(tp_cap, profile.max_tp_atr_mult * struct_atr)
+            min_rr = profile.min_risk_reward
+        else:
+            min_rr = MIN_RISK_REWARD
+            profile = None
+    except Exception:
+        min_rr = MIN_RISK_REWARD
+        profile = None
+
     # --- target: liquidity within reach, else capped risk multiple ------
     if bullish:
         candidates = [p["level"] for p in analysis["pools"]
@@ -508,18 +534,18 @@ def _stop_and_target(analysis: dict, direction: str, decimals: int) -> dict:
         candidates = sorted((t for t in candidates if price - tp_cap <= t < price), reverse=True)
         reward_of = lambda t: price - t  # noqa: E731
 
-    target = next((t for t in candidates if reward_of(t) / stop_dist >= MIN_RISK_REWARD), None)
+    target = next((t for t in candidates if reward_of(t) / stop_dist >= min_rr), None)
     target_basis = "liquidity"
     if target is None and candidates:
         target = candidates[-1]  # best reachable liquidity even if RR < min
     if target is None:
-        reward = min(2.0 * stop_dist, tp_cap)
+        reward = min(max(min_rr, 1.5) * stop_dist, tp_cap)
         target = price + reward if bullish else price - reward
         target_basis = "risk_multiple"
 
     risk = abs(price - stop)
     reward = abs(target - price)
-    return {
+    levels = {
         "entry": round(price, decimals),
         "stop_loss": round(stop, decimals),
         "take_profit": round(target, decimals),
@@ -532,6 +558,13 @@ def _stop_and_target(analysis: dict, direction: str, decimals: int) -> dict:
         "stop_exceeds_cap": stop_exceeds_cap,
         "target_basis": target_basis,
     }
+    if profile is not None and style == "intraday":
+        try:
+            from engine.intraday_gates import apply_level_profile_caps
+            levels = apply_level_profile_caps(levels, analysis, direction, profile)
+        except Exception:
+            pass
+    return levels
 
 
 def decide(

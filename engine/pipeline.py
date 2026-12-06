@@ -134,6 +134,42 @@ def _predict_locked(
     spread_ok = True
     data_valid = True
 
+    # Drift / pair-performance auto-pause
+    try:
+        from services.drift_monitor import is_pair_paused
+        pause = is_pair_paused(symbol, interval or primary_entry_tf(style), style)
+        if pause.get("paused"):
+            progress = on_progress or (lambda *_: None)
+            progress("decide", f"Pair paused: {pause.get('reason')}")
+            from engine.prediction_response import build_prediction_response
+            decision = {
+                "action": "NO_TRADE",
+                "confidence": 0.0,
+                "reasoning": [f"Pair/session paused: {pause.get('reason')}"],
+                "vetoes": [f"VETO: {pause.get('reason')}"],
+                "no_trade_reasons": [pause.get("reason")],
+                "entry": None, "stop_loss": None, "take_profit": None,
+                "trading_style": style,
+            }
+            return {
+                "symbol": symbol,
+                "interval": interval or primary_entry_tf(style),
+                "trading_style": style,
+                "decision": decision,
+                "prediction": build_prediction_response(symbol, style, decision, {
+                    "structure": {"events": [], "trend": 0},
+                    "pools": [], "sweeps": [], "fvgs": [], "valid_order_blocks": [],
+                    "premium_discount": {"zone": "equilibrium", "position": 0.5},
+                    "dealing_range": {},
+                }),
+                "position_sizing": None,
+                "calculator": None,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "analysis_summary": {"killzone": None, "paused": True},
+            }
+    except Exception as exc:
+        log.debug("pause check skipped: %s", exc)
+
     if mtf:
         from engine.topdown import topdown_analyze
         progress("fetch", f"Top-down analysis for {symbol} ({style}): {' -> '.join(timeframe_labels(style))}...")
@@ -245,12 +281,39 @@ def _predict_locked(
     # Automated pip / position calculator (default account assumptions;
     # clients recalculate live via POST /calculator).
     calculator = None
+    position_sizing = None
     if decision.get("entry") and decision.get("stop_loss") and decision.get("take_profit"):
         try:
             from engine.risk_calc import pip_calculator
+            from config.trade_profile import get_profile
+            profile = get_profile(style)
             calculator = pip_calculator(
                 symbol, decision["entry"], decision["stop_loss"], decision["take_profit"],
+                balance=1000.0, risk_pct=profile.risk_pct,
             )
+            from services.risk import size_trade
+            position_sizing = size_trade(
+                symbol=symbol,
+                entry=decision["entry"],
+                stop_loss=decision["stop_loss"],
+                take_profit=decision["take_profit"],
+                balance=1000.0,
+                risk_pct=profile.risk_pct,
+            )
+            if position_sizing.get("action") == "NO_TRADE":
+                decision = dict(decision)
+                decision["action"] = "NO_TRADE"
+                decision.setdefault("vetoes", []).append(
+                    f"VETO: {position_sizing.get('reason')}"
+                )
+                decision.setdefault("no_trade_reasons", []).append(position_sizing.get("reason"))
+                decision["reasoning"] = list(decision.get("reasoning") or []) + [
+                    f"Position sizing blocked: {position_sizing.get('reason')}"
+                ]
+                prediction = build_prediction_response(
+                    symbol, style, decision, analysis,
+                    mtf_context=mtf_context, validation=validation,
+                )
         except Exception as exc:
             log.warning("pip calculator failed for %s: %s", symbol, exc)
 
@@ -263,6 +326,7 @@ def _predict_locked(
         "prediction": prediction,
         "validation": validation,
         "calculator": calculator,
+        "position_sizing": position_sizing,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "data_source": source,
         "data_diagnostics": __import__("engine.data", fromlist=["get_last_data_diagnostics"]).get_last_data_diagnostics(),
@@ -296,6 +360,11 @@ def _predict_locked(
             "htf_bias": analysis.get("htf_bias"),
         },
     }
+    try:
+        from services.execution_guard import log_decision
+        log_decision(symbol, decision, source="pipeline")
+    except Exception:
+        pass
     progress("done", f"{symbol}: {decision['action']} (confidence {decision['confidence']:.0%})")
     return result
 

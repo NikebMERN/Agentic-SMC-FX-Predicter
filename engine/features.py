@@ -1,11 +1,9 @@
 # engine/features.py
-"""Per-candle feature matrix for the on-demand ML model.
+"""Per-candle feature matrix for the LEGACY on-demand direction model.
 
-Unlike the legacy pipeline (one summary row per CSV), every candle
-becomes a training sample: the features describe the SMC/ICT state at
-that moment and the label is the direction of the forward move, so the
-model learns from hundreds of samples of THIS pair's own history each
-time a prediction is requested.
+Deprecated for live meta-model training: prefer ml.feature_schema meta
+features + ml.labels triple-barrier labels. build_labels still uses a
+forward-move horizon for legacy model_trainer tests only.
 """
 import numpy as np
 import pandas as pd

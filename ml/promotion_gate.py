@@ -45,10 +45,15 @@ def evaluate_promotion(
     active_metrics: dict | None = None,
     *,
     gate: dict | None = None,
+    allow_auto_promote: bool | None = None,
 ) -> dict:
     gate = gate or get_promotion_gate()
     reasons: list[str] = []
     passed = True
+    # Nightly intraday challengers may auto-promote when they beat the champion
+    # on expectancy / profit factor / drawdown even if the global flag is off.
+    if allow_auto_promote is None:
+        allow_auto_promote = False
 
     for key, min_val in (
         ("walk_forward_score", gate["min_walk_forward_score"]),
@@ -116,7 +121,7 @@ def evaluate_promotion(
                 passed = False
                 reasons.append(f"win-rate improvement not statistically significant (z={z_score:.2f})")
 
-    if not promotion_enabled() and passed:
+    if not promotion_enabled() and not allow_auto_promote and passed:
         reasons.append("promotion disabled by feature flag")
         passed = False
 

@@ -13,7 +13,8 @@ def test_pair_conversion():
 
 def test_trading_style_ladders():
     assert normalize_trading_style("scalp") == "scalping"
-    assert "240min" in all_timeframes("intraday")
+    assert "15min" in all_timeframes("intraday")
+    assert "5min" in all_timeframes("intraday")
     assert "daily" in all_timeframes("swing")
 
 

@@ -65,10 +65,10 @@ OANDA_GRANULARITY = {
     "day": "D",
 }
 
-# LTF -> HTF mapping for bias context
+# LTF -> HTF mapping for bias context (intraday: M5→M15, M1→M5)
 HTF_INTERVAL_MAP = {
-    "1min": "15min",
-    "5min": "60min",
+    "1min": "5min",
+    "5min": "15min",
     "15min": "60min",
     "30min": "60min",
     "60min": "240min",
@@ -162,6 +162,15 @@ RESAMPLE_FALLBACKS = {
     "240min": (("60min", "240min"),),
     "daily": (("240min", "1D"), ("60min", "1D")),
     "day": (("240min", "1D"), ("60min", "1D")),
+}
+
+# When only a coarser cache exists (common in tests / cache-only), reuse it as a
+# stand-in for finer intraday frames rather than failing the whole stack.
+COARSE_CACHE_FALLBACKS = {
+    "1min": ("5min", "15min", "30min", "60min"),
+    "5min": ("15min", "30min", "60min"),
+    "15min": ("30min", "60min"),
+    "30min": ("60min",),
 }
 
 
@@ -457,6 +466,26 @@ def get_data(symbol: str, interval: str = INTERVAL, fetch: bool = True) -> tuple
             "detail": f"{len(cached)} candles resampled from {source_interval}",
         })
         return cached, "resampled_cache"
+
+    for coarse in COARSE_CACHE_FALLBACKS.get(interval, ()):
+        coarse_df = load_cached(symbol, coarse)
+        if coarse_df is None or coarse_df.empty or len(coarse_df) < 50:
+            continue
+        warnings = _validate_provider_frame(coarse_df, coarse)
+        warnings = list(warnings) + [f"serving {coarse} cache as stand-in for {interval}"]
+        diagnostics.update({
+            "provider": "coarse_cache",
+            "fallback_used": True,
+            "fallback_from": coarse,
+            "warnings": warnings,
+        })
+        diagnostics["attempts"].append({
+            "provider": "coarse_cache",
+            "ok": True,
+            "detail": f"{len(coarse_df)} candles from {coarse} used for {interval}",
+        })
+        log.info("Using %s cache as stand-in for %s/%s (%d bars)", coarse, symbol, interval, len(coarse_df))
+        return coarse_df, "coarse_cache"
 
     try:
         from services.health_monitor import record_failure

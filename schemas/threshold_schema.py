@@ -187,7 +187,7 @@ class RiskRewardThresholds(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     min_risk_reward_scalp: float = Field(1.5, ge=1, le=3)
-    min_risk_reward_intraday: float = Field(2.0, ge=1.5, le=4)
+    min_risk_reward_intraday: float = Field(1.5, ge=1.5, le=4)
     min_risk_reward_swing: float = Field(2.5, ge=1.5, le=5)
     max_stop_distance_atr_multiplier: float = Field(1.5, ge=0.5, le=4)
     min_stop_distance_pips_major: float = Field(3, ge=1, le=10)
@@ -370,7 +370,11 @@ def min_risk_reward_for_style(thresholds: SmcIctThresholds, trading_style: str) 
         return rr.min_risk_reward_scalp
     if style == "swing":
         return rr.min_risk_reward_swing
-    return rr.min_risk_reward_intraday
+    try:
+        from config.trade_profile import get_profile
+        return float(get_profile("intraday").min_risk_reward)
+    except Exception:
+        return rr.min_risk_reward_intraday
 
 
 def max_spread_pips_for_pair(thresholds: SmcIctThresholds, pair_tier: str) -> float:

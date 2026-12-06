@@ -2,18 +2,22 @@
 """Trading style → multi-timeframe ladder for top-down SMC/ICT analysis."""
 from __future__ import annotations
 
-STYLE_LADDERS: dict[str, dict[str, list[str]]] = {
+import os
+
+# Baseline ladders. The "intraday" ladder is overridden by config.trade_profile
+# (M15 bias / M5 entry / optional M1 refine) so env TF_* knobs take effect.
+_BASE_STYLE_LADDERS: dict[str, dict[str, list[str]]] = {
     "scalping": {
         "parent": ["60min", "240min"],
         "structure": ["60min"],
         "setup": ["15min"],
-        "execution": ["5min", "3min", "1min"],
+        "execution": ["5min", "1min"],
     },
     "intraday": {
-        "parent": ["240min", "60min"],
-        "structure": ["60min"],
-        "setup": ["30min", "15min"],
-        "execution": ["5min"],
+        "parent": ["15min"],
+        "structure": ["15min"],
+        "setup": ["5min"],
+        "execution": ["5min", "1min"],
     },
     "swing": {
         "parent": ["daily", "240min"],
@@ -23,7 +27,7 @@ STYLE_LADDERS: dict[str, dict[str, list[str]]] = {
     },
 }
 
-VALID_STYLES = frozenset(STYLE_LADDERS.keys())
+VALID_STYLES = frozenset(_BASE_STYLE_LADDERS.keys())
 
 # Human-readable labels for API / UI
 TF_LABELS = {
@@ -46,6 +50,37 @@ HORIZON_ALIASES = {
 }
 
 
+def _intraday_ladder_from_profile() -> dict[str, list[str]]:
+    try:
+        from config.trade_profile import get_profile
+
+        return get_profile("intraday").ladder()
+    except Exception:
+        structure = os.getenv("TF_STRUCTURE", "15min").strip() or "15min"
+        setup = os.getenv("TF_SETUP", "5min").strip() or "5min"
+        execution = os.getenv("TF_EXECUTION", "5min").strip() or "5min"
+        refine = (os.getenv("TF_REFINE", "1min") or "").strip() or None
+        exec_tfs = [execution]
+        if refine and refine not in exec_tfs:
+            exec_tfs.append(refine)
+        return {
+            "parent": [structure],
+            "structure": [structure],
+            "setup": [setup],
+            "execution": exec_tfs,
+        }
+
+
+def _style_ladders() -> dict[str, dict[str, list[str]]]:
+    ladders = {k: {lk: list(lv) for lk, lv in v.items()} for k, v in _BASE_STYLE_LADDERS.items()}
+    ladders["intraday"] = _intraday_ladder_from_profile()
+    return ladders
+
+
+# Public alias kept for callers/tests that import STYLE_LADDERS
+STYLE_LADDERS = _style_ladders()
+
+
 def normalize_trading_style(raw: str | None) -> str:
     """Map horizon/tradingStyle input to scalping | intraday | swing."""
     key = (raw or "intraday").strip().lower().replace("-", "_")
@@ -56,7 +91,10 @@ def normalize_trading_style(raw: str | None) -> str:
 
 
 def ladder_for(style: str) -> dict[str, list[str]]:
-    return STYLE_LADDERS[normalize_trading_style(style)]
+    style = normalize_trading_style(style)
+    if style == "intraday":
+        return _intraday_ladder_from_profile()
+    return _BASE_STYLE_LADDERS[style]
 
 
 def all_timeframes(style: str) -> list[str]:
@@ -79,7 +117,7 @@ def timeframe_labels(style: str) -> list[str]:
 def primary_entry_tf(style: str) -> str:
     """Default entry/analysis frame when MTF auto is selected."""
     lad = ladder_for(style)
-    setup = lad.get("setup") or ["30min"]
+    setup = lad.get("setup") or ["5min"]
     return setup[0]
 
 
@@ -87,3 +125,9 @@ def primary_execution_tf(style: str) -> str:
     lad = ladder_for(style)
     execution = lad.get("execution") or ["5min"]
     return execution[0]
+
+
+def primary_structure_tf(style: str) -> str:
+    lad = ladder_for(style)
+    structure = lad.get("structure") or lad.get("parent") or ["15min"]
+    return structure[0]

@@ -111,15 +111,34 @@ def serialize(obj):
     return {c.name: getattr(obj, c.name) for c in obj.__table__.columns}
 
 
-def risk_lot_size(balance: float, risk_pct: float, entry: float, stop_loss: float, symbol: str) -> float:
-    """Lot size so that hitting the SL loses balance * risk_pct."""
-    pip_size = 0.01 if symbol.upper().endswith("JPY") else 0.0001
-    pip_value_per_lot = 10.0  # simplified standard-lot pip value (USD)
-    sl_pips = abs(entry - stop_loss) / pip_size
-    if sl_pips <= 0:
-        return 0.01
-    lots = (balance * risk_pct) / (sl_pips * pip_value_per_lot)
-    return max(0.01, round(lots, 2))
+def risk_lot_size(
+    balance: float,
+    risk_pct: float,
+    entry: float,
+    stop_loss: float,
+    symbol: str,
+    take_profit: float | None = None,
+    leverage: int = 100,
+) -> float:
+    """Lot size so that hitting the SL loses balance * risk_pct (floored micro lots)."""
+    from services.risk import size_trade
+
+    # risk_pct on Account is historically a fraction (0.01); size_trade wants percent points.
+    pct = float(risk_pct)
+    if pct <= 0.05:
+        pct = pct * 100.0
+    sized = size_trade(
+        symbol=symbol,
+        entry=entry,
+        stop_loss=stop_loss,
+        take_profit=take_profit,
+        balance=balance,
+        risk_pct=pct,
+        leverage=leverage,
+    )
+    if sized.get("action") == "NO_TRADE":
+        return 0.0
+    return float(sized.get("lots") or 0.0)
 
 
 # ---------------- AUTH ROUTES ----------------
@@ -911,7 +930,45 @@ def predict_stream(user_id, account_id):
             finally:
                 db.close()
 
-            lot_size = risk_lot_size(balance, risk_pct, decision["entry"], decision["stop_loss"], symbol)
+            from utils import config as app_config
+            from services.risk import size_trade as _size_trade
+
+            pct = float(risk_pct)
+            if pct <= 0.05:
+                pct *= 100.0
+            sized = _size_trade(
+                symbol=symbol,
+                entry=decision["entry"],
+                stop_loss=decision["stop_loss"],
+                take_profit=decision.get("take_profit"),
+                balance=balance,
+                risk_pct=pct,
+            )
+            result["position_sizing"] = sized
+            if sized.get("action") == "NO_TRADE":
+                yield (
+                    f"data: [RISK] NO_TRADE sizing: {sized.get('reason')} "
+                    f"(account balance {balance})\n\n"
+                )
+                yield f"data: [PREDICT] Prediction process completed.\n\n"
+                return
+
+            # Paper/practice default: do not auto-open unless explicitly enabled.
+            if not getattr(app_config, "AUTO_OPEN_TRADES", False):
+                yield (
+                    f"data: [RISK] Auto-open disabled (paper mode). "
+                    f"Suggested {sized.get('lots')} lots, risk ${sized.get('risk_$')}, "
+                    f"margin ${sized.get('margin_required')}\n\n"
+                )
+                yield f"data: [PREDICT] Prediction process completed.\n\n"
+                return
+
+            lot_size = float(sized.get("lots") or 0.0)
+            if lot_size <= 0:
+                yield f"data: [RISK] Lot size is zero — trade not opened.\n\n"
+                yield f"data: [PREDICT] Prediction process completed.\n\n"
+                return
+
             trade = open_trade(
                 user_id=user_id,
                 account_id=account_id,

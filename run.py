@@ -776,10 +776,31 @@ def start_scheduler():
             from services.alert_scanner import run_alert_scan
             run_alert_scan()
 
+        def _weekly():
+            from services.nightly_retrain import run_retrain
+            run_retrain(run_type="WEEKLY")
+
+        def _drift():
+            from services.drift_monitor import drain_retrain_queue, evaluate_all_active_pairs
+            evaluate_all_active_pairs()
+            drain_retrain_queue()
+
+        weekly_cron = os.getenv("WEEKLY_RETRAIN_CRON", "0 3 * * 0")
+        wparts = weekly_cron.split()
+        if len(wparts) == 5:
+            wtrigger = CronTrigger(
+                minute=wparts[0], hour=wparts[1], day=wparts[2],
+                month=wparts[3], day_of_week=wparts[4], timezone=tz,
+            )
+        else:
+            wtrigger = CronTrigger(day_of_week="sun", hour=3, minute=0, timezone=tz)
+
         sched.add_job(_nightly, trigger, id="nightly_retrain", replace_existing=True)
+        sched.add_job(_weekly, wtrigger, id="weekly_retrain", replace_existing=True)
         sched.add_job(_alerts, "interval", minutes=15, id="alert_scanner", replace_existing=True)
+        sched.add_job(_drift, "interval", minutes=60, id="drift_monitor", replace_existing=True)
         sched.start()
-        log.info("APScheduler started (nightly retrain + 15m alert scan)")
+        log.info("APScheduler started (nightly+weekly retrain, drift monitor, 15m alert scan)")
         return sched
     except Exception as exc:
         log.warning("Scheduler not started: %s", exc)
@@ -1077,29 +1098,52 @@ def cmd_backtest(args) -> int:
 
     import pandas as pd
 
+    from config.trade_profile import get_profile
     from engine.backtest import run_backtest
-    from engine.data import csv_path
+    from engine.data import csv_path, load_cached
     from utils.config import INTERVAL
     from utils.settings import get_supported_pairs
+
+    profile_name = getattr(args, "profile", None) or "intraday"
+    profile = get_profile(profile_name)
+    interval = getattr(args, "interval", None) or (
+        profile.primary_entry_tf() if profile_name == "intraday" else INTERVAL
+    )
 
     symbol_arg = (args.symbol or "all").upper()
     symbols = get_supported_pairs() if symbol_arg == "ALL" else [symbol_arg]
     results = []
 
     for sym in symbols:
-        path = csv_path(sym, INTERVAL)
-        if not os.path.isfile(path):
+        path = csv_path(sym, interval)
+        df = None
+        if os.path.isfile(path):
+            df = pd.read_csv(path, index_col=0, parse_dates=True)
+        else:
+            # Fall back to any cached / coarse stand-in
+            try:
+                from engine.data import get_data
+                df, _ = get_data(sym, interval, fetch=False)
+            except Exception:
+                df = load_cached(sym, INTERVAL)
+        if df is None or getattr(df, "empty", True):
             log.warning("No CSV for %s — skipping", sym)
             continue
-        df = pd.read_csv(path, index_col=0, parse_dates=True)
-        report = run_backtest(df, sym)
+        report = run_backtest(
+            df, sym,
+            trading_style=profile_name if profile_name in ("intraday", "scalping", "swing") else "intraday",
+            interval=interval,
+            profile_name=profile_name,
+        )
         results.append(report)
         if report.get("error"):
             print(f"{sym}: {report['error']}")
         else:
             print(
                 f"{sym}: win_rate={report['win_rate']:.1%} trades={report['trades']} "
-                f"avg_rr={report['avg_rr']} max_dd={report['max_drawdown_pct']}%"
+                f"expectancy_R={report.get('expectancy', report.get('avg_rr'))} "
+                f"pf={report.get('profit_factor')} max_dd={report['max_drawdown_pct']}% "
+                f"avg_hold={report.get('avg_hold_hours')}h trades/day={report.get('trades_per_day')}"
             )
 
     if not results:
@@ -1111,7 +1155,8 @@ def cmd_backtest(args) -> int:
     out_path = os.path.join(logs_dir, "backtest_report.json")
     payload = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "interval": INTERVAL,
+        "interval": interval,
+        "profile": profile_name,
         "pairs": results,
     }
     with open(out_path, "w", encoding="utf-8") as fh:
@@ -1157,6 +1202,12 @@ def main():
     sub.add_parser("backup", help="backup database to backups/")
     p_backtest = sub.add_parser("backtest", help="walk-forward backtest on cached CSVs")
     p_backtest.add_argument("symbol", nargs="?", default="all", help="pair symbol or 'all'")
+    p_backtest.add_argument(
+        "--profile",
+        default="intraday",
+        help="trade profile (default: intraday)",
+    )
+    p_backtest.add_argument("--interval", default=None, help="override candle interval")
     p_dev = sub.add_parser("dev", help="run everything + Vite admin dev server (:5174)")
     p_dev.add_argument("--no-build", action="store_true", help="skip production admin build")
 

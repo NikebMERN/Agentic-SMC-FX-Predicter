@@ -1,13 +1,11 @@
 # engine/model_trainer.py
-"""On-demand, per-symbol model training.
+"""LEGACY on-demand, per-symbol direction model (forward-move labels).
 
-Every prediction request trains a fresh model on the pair's freshest
-CSV (time-ordered validation split for an honest accuracy figure, then
-a refit on the full history) and immediately predicts the latest
-candle. Each pair gets its own model file: model/{SYMBOL}_{interval}.joblib.
+Deprecated for live prediction: the pipeline loads the champion *meta*-model
+via services.ml_service / nightly_retrain instead of calling train_and_predict
+on every request. Kept for admin tooling and regression tests only.
 
-Feedback samples from closed trades and 24h reviews are merged into
-training data. Models are saved as candidates — admin must promote them.
+Prefer ml.train_model + triple-barrier meta-labels (ml.labels.evaluate_triple_barrier).
 """
 import os
 import sys

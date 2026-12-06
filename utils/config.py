@@ -67,7 +67,26 @@ ALLOW_CACHE_ONLY_PRODUCTION = (
 # OANDA ships UTC and gets converted).
 DATA_TZ = os.getenv("DATA_TZ", "America/New_York")
 
-INTERVAL = os.getenv("DATA_INTERVAL", "60min")
+INTERVAL = os.getenv("DATA_INTERVAL", "5min")
+
+# Intraday top-down ladder (overridable; see config.trade_profile).
+TF_STRUCTURE = os.getenv("TF_STRUCTURE", "15min").strip() or "15min"
+TF_SETUP = os.getenv("TF_SETUP", "5min").strip() or "5min"
+TF_EXECUTION = os.getenv("TF_EXECUTION", "5min").strip() or "5min"
+TF_REFINE = (os.getenv("TF_REFINE", "1min") or "").strip() or None
+TRADE_PROFILE = os.getenv("TRADE_PROFILE", "intraday").strip().lower() or "intraday"
+
+# Safety: paper/practice by default. Live broker submits require LIVE_TRADING=true.
+LIVE_TRADING = (
+    os.getenv("LIVE_TRADING", "false").strip().lower() in {"1", "true", "yes", "on"}
+)
+PAPER_TRADING = not LIVE_TRADING or (
+    os.getenv("PAPER_TRADING", "true").strip().lower() in {"1", "true", "yes", "on"}
+)
+# When false, accepted signals are not auto-opened as local DB trades.
+AUTO_OPEN_TRADES = (
+    os.getenv("AUTO_OPEN_TRADES", "false").strip().lower() in {"1", "true", "yes", "on"}
+)
 
 # Skip live re-fetch when the pair's CSV is younger than this — protects
 # the provider quota when several predictions arrive close together.

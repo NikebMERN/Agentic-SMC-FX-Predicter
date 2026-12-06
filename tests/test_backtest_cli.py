@@ -12,9 +12,14 @@ def test_backtest_cli_writes_report(synthetic_ohlc, monkeypatch):
 
     path = os.path.join(DATA_DIR, f"TSTUSD_{INTERVAL}.csv")
     synthetic_ohlc.to_csv(path)
+    # Also write 5min stand-in for intraday profile default
+    path5 = os.path.join(DATA_DIR, "TSTUSD_5min.csv")
+    synthetic_ohlc.to_csv(path5)
 
     class Args:
         symbol = "TSTUSD"
+        profile = "intraday"
+        interval = None
 
     from run import cmd_backtest
 
@@ -27,11 +32,13 @@ def test_backtest_cli_writes_report(synthetic_ohlc, monkeypatch):
             data = json.load(fh)
         assert "pairs" in data
         assert "generated_at" in data
+        assert data.get("profile") == "intraday"
         assert isinstance(data["pairs"], list)
         assert data["pairs"]
         first = data["pairs"][0]
         for key in ("symbol", "trades", "win_rate", "avg_rr", "max_drawdown_pct"):
             assert key in first
     finally:
-        if os.path.exists(path):
-            os.remove(path)
+        for p in (path, path5):
+            if os.path.exists(p):
+                os.remove(p)

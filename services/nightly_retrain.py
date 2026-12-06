@@ -155,8 +155,17 @@ def run_retrain(*, run_type: str = "NIGHTLY", pairs: list[str] | None = None) ->
         groups = _group_records(records)
         target_pairs = pairs or list(settings.get_supported_pairs() or SUPPORTED_PAIRS)
 
+        try:
+            from config.trade_profile import get_profile
+            entry_tf = get_profile("intraday").primary_entry_tf()
+        except Exception:
+            entry_tf = "5min"
+        intervals = ("60min", "30min", "15min", "5min")
+        if entry_tf not in intervals:
+            intervals = intervals + (entry_tf,)
+
         for symbol in target_pairs:
-            for interval in ("60min", "30min", "15min"):
+            for interval in intervals:
                 for style in ("intraday", "scalping", "swing"):
                     key = (symbol.upper(), interval, style)
                     group = groups.get(key, [])
@@ -165,7 +174,11 @@ def run_retrain(*, run_type: str = "NIGHTLY", pairs: list[str] | None = None) ->
 
                     pairs_processed += 1
                     try:
-                        result = _train_pair_group(key, group, dataset_version_id=dataset_version.id)
+                        result = _train_pair_group(
+                            key, group,
+                            dataset_version_id=dataset_version.id,
+                            run_type=run_type,
+                        )
                         if result:
                             models_created += 1
                             if result.get("promoted"):
@@ -173,6 +186,13 @@ def run_retrain(*, run_type: str = "NIGHTLY", pairs: list[str] | None = None) ->
                     except Exception as exc:
                         log.exception("Retrain failed for %s", key)
                         errors.append(f"{key}: {exc}")
+
+        # Drift scan after training
+        try:
+            from services.drift_monitor import evaluate_all_active_pairs
+            evaluate_all_active_pairs()
+        except Exception as exc:
+            log.warning("Drift monitor pass failed: %s", exc)
 
         status = "COMPLETED" if not errors else "COMPLETED_WITH_ERRORS"
         _finalize_run(run_id, status, pairs_processed, models_created, models_promoted, errors)
@@ -197,6 +217,7 @@ def _train_pair_group(
     group: list[dict],
     *,
     dataset_version_id: int | None = None,
+    run_type: str = "NIGHTLY",
 ) -> dict | None:
     symbol, interval, style = key
     feature_cols = list(group[0]["features"].keys())
@@ -262,7 +283,9 @@ def _train_pair_group(
         except json.JSONDecodeError:
             pass
 
-    promo = evaluate_promotion(metrics, active_metrics)
+    # Intraday / weekly full runs may auto-promote when OOS expectancy/PF/DD beat champion
+    allow_auto = style == "intraday" or run_type in ("WEEKLY", "DRIFT", "MANUAL")
+    promo = evaluate_promotion(metrics, active_metrics, allow_auto_promote=allow_auto)
     from db.models import ShadowEvaluation
     db = SessionLocal()
     try:

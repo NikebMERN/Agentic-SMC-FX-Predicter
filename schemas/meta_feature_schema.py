@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
 
-FEATURE_SCHEMA_VERSION = "v1"
+FEATURE_SCHEMA_VERSION = "v1.1"
 
 
 class MetaFeatureSnapshot(BaseModel):
@@ -52,6 +52,16 @@ class MetaFeatureSnapshot(BaseModel):
     day_of_week: int = 0
     threshold_version_id: int | None = None
     rule_engine_version: str = "v1"
+    # v1.1 ATR-normalized / regime features (defaults keep old vectors loadable)
+    session_id: int = 0  # 0=other, 1=London, 2=NY
+    spread_pips: float = 0.0
+    atr_percentile: float = 0.5
+    dist_liquidity_atr: float = 0.0
+    htf_bias_code: int = 0  # -1 bearish, 0 neutral, 1 bullish
+    regime_adx: float = 20.0
+    regime_trend: int = 0  # 1 trend, 0 range
+    sl_atr: float = 0.0
+    tp_atr: float = 0.0
 
     def feature_vector(self) -> dict[str, float | int | bool]:
         return self.model_dump(exclude={"schema_version", "symbol", "interval", "trading_style", "rule_action"})

@@ -122,9 +122,13 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
             "min_confidence_for_bias": 0.60,
             "score_bias_minimum": 60,
         },
-        "risk_reward": {"min_risk_reward_intraday": 2.0},
+        "risk_reward": {
+            "min_risk_reward_intraday": 1.5,
+            "max_stop_distance_atr_multiplier": 1.5,
+        },
         "spread": {"max_spread_pips_major": 2.0},
         "verification": {"min_move_for_up_down_pips_m15": 8},
+        "news": {"news_block_before_minutes": 15, "news_block_after_minutes": 15},
     },
     "swing": {
         "decision": {

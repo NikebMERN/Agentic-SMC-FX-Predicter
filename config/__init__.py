@@ -5,6 +5,7 @@ from config.smc_ict_thresholds import (
     TIMEFRAME_PRESETS,
     resolve_thresholds,
 )
+from config.trade_profile import DEFAULT_PROFILE_NAME, TradeProfile, get_profile, list_profiles
 
 __all__ = [
     "DEFAULT_THRESHOLDS",
@@ -12,4 +13,8 @@ __all__ = [
     "STYLE_PRESETS",
     "TIMEFRAME_PRESETS",
     "resolve_thresholds",
+    "DEFAULT_PROFILE_NAME",
+    "TradeProfile",
+    "get_profile",
+    "list_profiles",
 ]

@@ -82,5 +82,6 @@ def test_provider_chain_falls_back_and_pins(monkeypatch):
 
 def test_get_data_uses_cache_when_no_provider(synthetic_csv):
     df, source = market_data.get_data("TSTUSD", fetch=True)
-    assert source == "cache"
+    # Direct interval cache, or coarser CSV stand-in when only 60min exists.
+    assert source in ("cache", "coarse_cache")
     assert len(df) > 0

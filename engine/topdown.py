@@ -160,7 +160,10 @@ def topdown_analyze(
     entry_tf = primary_entry_tf(style)
     df_entry = frames.get(entry_tf)
     if df_entry is None:
-        for fallback in ladder["setup"] + ladder.get("execution", []) + ["60min", "30min"]:
+        for fallback in ladder["setup"] + ladder.get("execution", []) + list(ladder.get("structure", [])) + ["15min", "30min", "60min"]:
+            if fallback not in frames:
+                fb_df, _ = _load(symbol, fallback, fetch)
+                frames[fallback] = fb_df
             if frames.get(fallback) is not None:
                 entry_tf = fallback
                 df_entry = frames[fallback]
@@ -228,11 +231,21 @@ def topdown_analyze(
 
     price = analysis["price"]
 
-    # Inject HTF context into entry analysis
+    # Inject HTF / structure ATR context into entry analysis
     if primary_htf:
         analysis["htf_bias"] = primary_htf
         analysis["higher_timeframe_bias"] = primary_htf.get("bias_label", "NEUTRAL")
         note("analyze", primary_htf["reason"])
+
+    struct_tf = (ladder.get("structure") or ["15min"])[0]
+    struct_frame = frames.get(struct_tf)
+    if struct_frame is not None and len(struct_frame) >= 20:
+        try:
+            from engine.smc import atr as _atr
+            analysis["structure_atr"] = float(_atr(struct_frame, 14).iloc[-1])
+            analysis["m15_atr"] = analysis["structure_atr"]
+        except Exception:
+            pass
 
     if htf_conflict:
         analysis["htf_conflict"] = htf_conflict

@@ -8,13 +8,37 @@ OUTCOME_WIN = 10
 OUTCOME_LOSS = -5
 OUTCOME_NEUTRAL = 0
 
-# ✅ FIXED: accept entry_price explicitly
-def pip_value_per_lot(symbol: str) -> float:
-    pip_size = 0.01 if symbol.upper().endswith("JPY") else 0.0001
-    return 100_000 * pip_size  # simplified pip value per lot
+def pip_value_per_lot(symbol: str, entry: float | None = None) -> float:
+    """USD pip value per standard lot (JPY + cross conversion via cached rates)."""
+    from services.risk import pip_value_per_lot_usd
+    value, _approx = pip_value_per_lot_usd(symbol, entry)
+    return float(value)
 
 def open_trade(user_id: int, account_id: int, symbol: str, side: str, entry_price: float,
                stop_loss: float, take_profit: float | None, lot_size: float, confidence: float):
+    from services.execution_guard import assert_can_submit_broker_order, log_decision
+
+    # Local DB journal only. Broker routing is blocked unless LIVE_TRADING=true
+    # (no broker adapter is wired yet — this guard documents the safety boundary).
+    broker = assert_can_submit_broker_order(f"open_trade {symbol}")
+
+    log_decision(
+        symbol,
+        {
+            "action": side,
+            "confidence": confidence,
+            "entry": entry_price,
+            "stop_loss": stop_loss,
+            "take_profit": take_profit,
+            "reasoning": [
+                f"open_trade lots={lot_size} mode={broker['mode']}",
+                broker.get("reason") or "live broker submit permitted",
+            ],
+            "vetoes": [],
+        },
+        source="trade_service",
+    )
+
     db = SessionLocal()
     try:
         trade = Trade(
@@ -80,7 +104,7 @@ def close_trade(trade_id: int, manual_close: bool = False):
 
         # Calculate PnL
         pip_size = 0.01 if trade.symbol.upper().endswith("JPY") else 0.0001
-        pip_val = pip_value_per_lot(trade.symbol)
+        pip_val = pip_value_per_lot(trade.symbol, trade.entry_price)
         if trade.side.upper() == "BUY":
             pips = (exit_price - trade.entry_price) / pip_size
         else:

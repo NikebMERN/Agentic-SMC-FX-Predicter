@@ -52,6 +52,23 @@ def build_meta_features(
     hour_of_day = int(getattr(now, "hour", 12))
     day_of_week = int(now.weekday()) if hasattr(now, "weekday") and callable(now.weekday) else 0
 
+    atr = float(analysis.get("structure_atr") or analysis.get("atr") or 0.0)
+    killzone = analysis.get("killzone")
+    session_id = 1 if killzone == "London" else (2 if killzone in ("NewYork", "NY") else 0)
+    htf_code = 1 if htf_dir == "bullish" else (-1 if htf_dir == "bearish" else 0)
+    spread_pips = float(analysis.get("spread_pips") or 0.0)
+    atr_percentile = float(analysis.get("atr_percentile") or 0.5)
+    dist_liq = 0.0
+    draw = analysis.get("liquidity_draw") or {}
+    if atr > 0 and draw.get("level") is not None and analysis.get("price"):
+        dist_liq = abs(float(draw["level"]) - float(analysis["price"])) / atr
+    elif atr > 0 and decision.get("take_profit") and analysis.get("price"):
+        dist_liq = abs(float(decision["take_profit"]) - float(analysis["price"])) / atr
+    regime_adx = float(analysis.get("adx") or analysis.get("regime_adx") or 20.0)
+    regime_trend = 1 if regime_adx >= 25 else 0
+    sl_atr = float(decision["sl_pips"] or 0) * (0.0001 if not str(analysis.get("symbol", "")).upper().endswith("JPY") else 0.01) / atr if atr > 0 and decision.get("sl_pips") else 0.0
+    tp_atr = float(decision["tp_pips"] or 0) * (0.0001 if not str(analysis.get("symbol", "")).upper().endswith("JPY") else 0.01) / atr if atr > 0 and decision.get("tp_pips") else 0.0
+
     return MetaFeatureSnapshot(
         schema_version=FEATURE_SCHEMA_VERSION,
         symbol=analysis.get("symbol", ""),
@@ -80,7 +97,7 @@ def build_meta_features(
         risk_reward=decision.get("risk_reward"),
         sl_pips=decision.get("sl_pips"),
         tp_pips=decision.get("tp_pips"),
-        atr=float(analysis.get("atr", 0)),
+        atr=atr,
         spread_ok=spread_ok,
         data_valid=data_valid,
         execution_confirmed=bool(analysis.get("execution_confirmed", False)),
@@ -96,4 +113,13 @@ def build_meta_features(
         day_of_week=day_of_week,
         threshold_version_id=threshold_version_id,
         rule_engine_version=RULE_ENGINE_VERSION,
+        session_id=session_id,
+        spread_pips=spread_pips,
+        atr_percentile=atr_percentile,
+        dist_liquidity_atr=float(dist_liq),
+        htf_bias_code=htf_code,
+        regime_adx=regime_adx,
+        regime_trend=regime_trend,
+        sl_atr=float(sl_atr),
+        tp_atr=float(tp_atr),
     )

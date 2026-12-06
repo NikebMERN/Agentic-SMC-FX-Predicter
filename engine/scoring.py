@@ -314,6 +314,28 @@ def compute_decision(
         vetoes.append("VETO: structural invalidation exceeds maximum stop distance")
         invalid_reasons.append("Protective structure is too far from entry")
 
+    # Hard intraday profile gates (kill zone, ATR TP/SL, spread%, news, day limits)
+    if trading_style == "intraday":
+        try:
+            from engine.intraday_gates import collect_intraday_vetoes
+            analysis_for_gates = dict(analysis)
+            analysis_for_gates["direction"] = direction
+            for v in collect_intraday_vetoes(
+                analysis_for_gates,
+                levels,
+                spread_ok=spread_ok,
+                spread_pips=analysis.get("spread_pips"),
+            ):
+                if v not in vetoes:
+                    vetoes.append(v)
+                    invalid_reasons.append(v.replace("VETO: ", ""))
+            # Merge profile-adjusted levels (ATR caps) when present
+            from config.trade_profile import get_profile as _gp
+            from engine.intraday_gates import apply_level_profile_caps
+            levels = apply_level_profile_caps(levels, analysis_for_gates, direction, _gp("intraday"))
+        except Exception:
+            pass
+
     confirmation = execution_confirmation(analysis, direction, max_bars=8)
     execution_ok = bool(analysis.get("execution_confirmed", False) or confirmation["confirmed"])
 
@@ -357,6 +379,7 @@ def compute_decision(
     return {
         "symbol": symbol,
         "strategy": mode,
+        "trading_style": trading_style,
         "action": action,
         "direction": direction if action != ACTION_NO_TRADE else None,
         "confidence": round(min(0.97, final_confidence), 4),
