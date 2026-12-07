@@ -93,7 +93,10 @@ def validate_candles(
         last_utc = last_ts.tz_convert("UTC")
     age_min = (now - last_utc).total_seconds() / 60.0
     if age_min > stale_max:
-        warnings.append(f"Last candle is {age_min:.0f} min old (stale threshold {stale_max:.0f} min)")
+        # Hard block: stale feed must not generate tradeable signals.
+        errors.append(
+            f"Last candle is {age_min:.0f} min old (stale threshold {stale_max:.0f} min) — signal blocked"
+        )
 
     if spread_pips is not None and spread_pips > max_spread:
         errors.append(f"Spread {spread_pips:.1f} pips exceeds max {max_spread:.1f} pips")

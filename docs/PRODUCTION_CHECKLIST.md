@@ -8,6 +8,9 @@
 - [x] Route-level lazy loading and loading fallbacks are enabled.
 - [x] Shared `/analyze` `signal` contract (setup_id, TP1/TP2, confidence breakdown, history, news).
 - [x] Root `config.yaml` + Finnhub news key (`FINNHUB_API_KEY`) wired for production.
+- [x] Gitleaks secret scan clean (see `docs/SECRET_SCAN.md`); Docker runs as non-root.
+- [x] Stale candles hard-block signals; news feed failures flag `news unavailable` and cut confidence.
+- [x] Look-ahead unit test asserts `confluence.analyze(prefix)` stability vs future bars.
 - [ ] Complete post-upgrade 210-test CI run finishes without timeout.
 - [ ] React Router high-severity audit findings are resolved.
 

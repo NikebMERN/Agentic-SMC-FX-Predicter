@@ -67,6 +67,10 @@ def build_signal_payload(
         warnings.append(hist.note)
 
     news = evaluate_news(symbol, direction=direction, provider=news_provider)
+    if news.unavailable:
+        warnings.append(
+            f"news unavailable: {news.unavailable_reason or 'calendar feed down — confidence reduced'}"
+        )
     if news.block:
         return _no_trade(
             symbol,

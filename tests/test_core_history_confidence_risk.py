@@ -113,6 +113,29 @@ def test_news_block_and_backtest_report():
     assert reports[0].dropped is True  # below min samples
 
 
+def test_news_unavailable_lowers_alignment():
+    from core.news.provider import FinnhubProvider, news_alignment_score
+
+    ctx = evaluate_news("EURUSD", direction="BUY", provider=FinnhubProvider(api_key=""))
+    assert ctx.unavailable is True
+    assert ctx.block is False
+    assert news_alignment_score(ctx) == 0.25
+
+
+def test_stale_candles_hard_block():
+    from engine.candle_validator import validate_candles
+
+    idx = pd.date_range("2020-01-01", periods=80, freq="5min", tz="UTC")
+    close = pd.Series(range(80), dtype=float) * 0.0001 + 1.1
+    df = pd.DataFrame(
+        {"Open": close, "High": close + 0.0003, "Low": close - 0.0003, "Close": close},
+        index=idx,
+    )
+    result = validate_candles(df, "EURUSD", "5min")
+    assert result["valid"] is False
+    assert any("stale" in e.lower() for e in result["errors"])
+
+
 def test_signal_builder_no_trade_without_setup():
     payload = build_signal_payload(
         symbol="EURUSD",

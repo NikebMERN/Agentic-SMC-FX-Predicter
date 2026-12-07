@@ -80,6 +80,8 @@ class NewsContext:
     bias: str = "neutral"  # aligned | conflict | neutral | block
     items: list[dict[str, Any]] = field(default_factory=list)
     block: bool = False
+    unavailable: bool = False
+    unavailable_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

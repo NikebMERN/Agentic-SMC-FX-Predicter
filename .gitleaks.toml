@@ -1,0 +1,18 @@
+# Allowlist known false positives (config field names + safe placeholders).
+title = "smartflow-gitleaks"
+
+[allowlist]
+description = "Non-secret config keys and documented placeholders"
+paths = [
+  '''\.gitleaks\.toml$''',
+]
+regexes = [
+  '''replace_with_64_hex_chars''',
+  '''replace_with_strong_admin_password''',
+  '''replace_with_email_app_password''',
+]
+stopwords = [
+  "stale_candle_max_minutes",
+  "min_bos_break_pips",
+  "min_choch_break_pips",
+]

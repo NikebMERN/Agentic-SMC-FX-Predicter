@@ -106,3 +106,52 @@ def test_no_lookahead_uses_only_prefix():
     # Should not raise / should not read beyond prefix (we only pass analysis)
     result = bos_pullback_ob(analysis)
     assert isinstance(result.found, bool)
+
+
+def test_confluence_analyze_prefix_equals_and_no_future_indices():
+    """At candle t, confluence.analyze(df.iloc[:t+1]) must not use bars after t.
+
+    Confirmed structure events deep enough for the swing window must be stable
+    when future bars are appended (no repaint of already-confirmed history).
+    """
+    from engine import confluence
+
+    n = 220
+    rng = np.random.default_rng(42)
+    idx = pd.date_range("2026-01-01", periods=n, freq="5min", tz="America/New_York")
+    close = 1.1 + np.cumsum(rng.normal(0, 0.00025, n))
+    df = pd.DataFrame(
+        {
+            "Open": close,
+            "High": close + 0.0004,
+            "Low": close - 0.0004,
+            "Close": close,
+            "Volume": 1,
+        },
+        index=idx,
+    )
+    t = 150
+    swing_w = 3
+    prefix = df.iloc[: t + 1]
+    a_prefix = confluence.analyze(prefix, "EURUSD", interval="5min", trading_style="intraday")
+    a_prefix_again = confluence.analyze(
+        df.iloc[: t + 1].copy(), "EURUSD", interval="5min", trading_style="intraday"
+    )
+    assert a_prefix["structure"]["trend"] == a_prefix_again["structure"]["trend"]
+    assert len(a_prefix["structure"]["events"]) == len(a_prefix_again["structure"]["events"])
+    for ev in a_prefix["structure"]["events"]:
+        assert int(ev.get("pos", 0)) <= t
+
+    a_full = confluence.analyze(df, "EURUSD", interval="5min", trading_style="intraday")
+    stable_cut = t - swing_w
+    early = [
+        (e.get("kind"), e.get("direction"), int(e.get("pos", -1)))
+        for e in a_prefix["structure"]["events"]
+        if int(e.get("pos", -1)) <= stable_cut
+    ]
+    late = [
+        (e.get("kind"), e.get("direction"), int(e.get("pos", -1)))
+        for e in a_full["structure"]["events"]
+        if int(e.get("pos", -1)) <= stable_cut
+    ]
+    assert early == late

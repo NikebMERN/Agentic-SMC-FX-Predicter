@@ -133,6 +133,16 @@ def is_high_impact_near(
                 "news_bias": ctx.bias,
                 "items": ctx.items,
             }
+        if ctx.unavailable:
+            return {
+                "blocked": False,
+                "reason": f"news unavailable: {ctx.unavailable_reason or 'feed down'}",
+                "event": None,
+                "news_risk": ctx.risk,
+                "news_bias": "unavailable",
+                "items": [],
+                "news_unavailable": True,
+            }
         return {
             "blocked": False,
             "reason": None,
@@ -142,6 +152,13 @@ def is_high_impact_near(
             "items": ctx.items,
         }
     except Exception as exc:
-        log.debug("core news provider unavailable: %s", exc)
-
-    return {"blocked": False, "reason": None, "event": None}
+        log.warning("core news provider unavailable: %s", exc)
+        return {
+            "blocked": False,
+            "reason": f"news unavailable: {exc}",
+            "event": None,
+            "news_unavailable": True,
+            "news_risk": 0.55,
+            "news_bias": "unavailable",
+            "items": [],
+        }
