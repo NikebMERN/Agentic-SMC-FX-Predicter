@@ -126,6 +126,8 @@ def verify_prediction_outcome(review_id: int) -> SignalOutcome | None:
             max_favorable_excursion=mfe,
             max_adverse_excursion=mae,
             meta_label=meta_label,
+            r_multiple=barrier.get("r_multiple"),
+            hold_hours=barrier.get("hold_hours"),
             verified_at=datetime.utcnow(),
         )
         db.add(so)

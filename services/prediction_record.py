@@ -2,7 +2,41 @@
 """Shared prediction review creation for web API and Telegram bot."""
 from __future__ import annotations
 
-from services.prediction_review import create_review
+from services.prediction_review import NON_TRADE_ACTIONS, create_review, is_trade_signal
+
+
+def _shadow_context(result: dict, decision: dict) -> tuple[bool, str | None, str | None]:
+    """Detect rule-approved setups vetoed by ML/risk — persist as shadow."""
+    final_action = (decision.get("action") or "").upper()
+    rule_action = (
+        decision.get("ml_gate_original_action")
+        or decision.get("rule_action")
+        or ""
+    )
+    rule_action = str(rule_action).upper()
+    if is_trade_signal(rule_action) and final_action in NON_TRADE_ACTIONS:
+        reasons = decision.get("no_trade_reasons") or decision.get("vetoes") or []
+        reason = "ml_gate"
+        joined = " ".join(str(r) for r in reasons).lower()
+        if "position sizing" in joined or "risk" in joined:
+            reason = "risk_gate"
+        elif "expectancy" in joined or "meta p(win)" in joined or "ml" in joined:
+            reason = "ml_gate"
+        return True, reason, rule_action
+    # Risk veto after ML may have left ml_gate_original_action as trade while action NO_TRADE
+    if final_action in NON_TRADE_ACTIONS and decision.get("entry") and decision.get("stop_loss"):
+        vetoes = decision.get("vetoes") or []
+        if any("Position sizing" in str(v) or "VETO" in str(v) for v in vetoes):
+            # Only shadow if confluence originally produced levels for a trade direction
+            direction = (decision.get("direction") or "").lower()
+            inferred = None
+            if direction in ("bullish", "buy"):
+                inferred = "BUY"
+            elif direction in ("bearish", "sell"):
+                inferred = "SELL"
+            if inferred:
+                return True, "risk_gate", inferred
+    return False, None, None
 
 
 def record_prediction_from_result(
@@ -13,17 +47,24 @@ def record_prediction_from_result(
     signal_id: int | None = None,
     source: str = "web",
 ):
-    """Persist a pipeline result as a tracked prediction review."""
+    """Persist a pipeline result as a tracked prediction review (or shadow)."""
     decision = result.get("decision") or {}
     entry = decision.get("entry")
     if entry is None and result.get("analysis_summary"):
         entry = result["analysis_summary"].get("price")
+
+    is_shadow, shadow_reason, rule_action = _shadow_context(result, decision)
+    predicted_action = decision.get("action", "NO_TRADE")
+    if is_shadow and rule_action:
+        # Keep rule direction so triple-barrier outcome resolution can run
+        predicted_action = rule_action
+
     review = create_review(
         signal_id=signal_id,
         user_id=user_id,
         symbol=result.get("symbol", ""),
         interval=result.get("interval", "60min"),
-        predicted_action=decision.get("action", "NO_TRADE"),
+        predicted_action=predicted_action,
         predicted_confidence=float(decision.get("confidence", 0)),
         entry_price=float(entry or 0),
         features={
@@ -32,11 +73,14 @@ def record_prediction_from_result(
             "prediction": result.get("prediction"),
             "score": decision.get("score"),
             "trading_style": result.get("trading_style"),
+            "final_pipeline_action": decision.get("action"),
+            "is_shadow": is_shadow,
+            "shadow_reason": shadow_reason,
         },
         horizon=horizon,
         direction=decision.get("direction"),
-        invalidation_price=decision.get("invalidation_price"),
-        target_price=decision.get("target_liquidity"),
+        invalidation_price=decision.get("invalidation_price") or decision.get("stop_loss"),
+        target_price=decision.get("target_liquidity") or decision.get("take_profit"),
         component_scores=decision.get("component_scores"),
         signals=result.get("structured_signals"),
         strategy_mode=result.get("strategy", "both"),
@@ -56,8 +100,45 @@ def record_prediction_from_result(
         spread=(result.get("validation") or {}).get("spread"),
         execution_delay_ms=result.get("execution_delay_ms"),
         manual_notes=result.get("manual_notes"),
+        is_shadow=is_shadow,
+        shadow_reason=shadow_reason,
     )
-    if review and user_id:
+    if review and user_id and not is_shadow:
         from services.confirmation_monitor import maybe_create_watch
         maybe_create_watch(user_id=user_id, review=review, result=result)
+
+    # Optional: offline score latest challenger on this snapshot (no decision effect)
+    if review and result.get("meta_feature_snapshot"):
+        try:
+            _score_challenger_shadow(result)
+        except Exception:
+            pass
     return review
+
+
+def _score_challenger_shadow(result: dict) -> None:
+    from services.ml_service import get_challenger_model
+    from ml.model_registry import load_bundle
+    from ml.predict_quality import predict_quality
+    from schemas.meta_feature_schema import MetaFeatureSnapshot
+
+    symbol = result.get("symbol", "")
+    interval = result.get("interval", "5min")
+    style = result.get("trading_style", "intraday")
+    challenger = get_challenger_model(symbol, interval, style)
+    if not challenger:
+        return
+    bundle = load_bundle(
+        challenger.id,
+        symbol=challenger.symbol,
+        interval=challenger.interval,
+        model_path=challenger.path or None,
+    )
+    if not bundle:
+        return
+    snap = result.get("meta_feature_snapshot") or {}
+    try:
+        features = MetaFeatureSnapshot(**snap) if isinstance(snap, dict) else snap
+    except Exception:
+        return
+    predict_quality(bundle, features)

@@ -38,6 +38,11 @@ def test_ml_monitoring_exposes_governance_and_history(client, admin_token):
     assert "models" in body
     assert "training_history" in body
     assert "promotion_history" in body
+    assert "champion_vs_challenger" in body
+    assert "drift_status" in body
+    assert "shadow_count" in body
+    assert "training_dataset_size" in body
+    assert "feedback_total" in body
 
 
 def test_performance_dashboard_groups_verified_results(client, admin_token):

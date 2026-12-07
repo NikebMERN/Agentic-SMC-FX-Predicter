@@ -6,8 +6,12 @@ from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
 
 
+# Plan default: isotonic once sample count clears the threshold
+ISOTONIC_MIN_SAMPLES = 200
+
+
 def choose_calibration_method(n_samples: int) -> str:
-    return "isotonic" if n_samples >= 500 else "sigmoid"
+    return "isotonic" if n_samples >= ISOTONIC_MIN_SAMPLES else "sigmoid"
 
 
 def build_calibrator(base_estimator, X, y, *, method: str | None = None):

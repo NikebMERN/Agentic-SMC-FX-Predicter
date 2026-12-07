@@ -2,8 +2,15 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client.js";
 import PageAlerts from "../components/PageAlerts.jsx";
 
-const TABS = ["overview", "models", "training", "backtests", "datasets", "promotions"];
+const TABS = ["overview", "models", "training", "backtests", "datasets", "promotions", "drift"];
 const metric = (value, digits = 3) => value == null ? "—" : Number(value).toFixed(digits);
+
+function statusLabel(row) {
+  if (row?.is_champion || row?.status === "champion" || row?.status === "ACTIVE") return "champion";
+  if (row?.status === "challenger" || row?.status === "CANDIDATE") return "challenger";
+  if (row?.status === "retired" || row?.status === "ARCHIVED") return "retired";
+  return row?.status || "—";
+}
 
 export default function MLOpsPage() {
   const [tab, setTab] = useState("overview");
@@ -36,10 +43,10 @@ export default function MLOpsPage() {
   useEffect(() => { load(); }, [load]);
 
   async function activate(id) {
-    if (!window.confirm(`Activate model version ${id}?`)) return;
+    if (!window.confirm(`Rollback / activate model version ${id} as champion?`)) return;
     try {
       await api(`/ml/model-versions/${id}/activate`, { method: "POST" });
-      setNotice(`Model ${id} activated. Previous active version remains available for rollback.`);
+      setNotice(`Model ${id} is now champion. Previous champion was retired (rollback available).`);
       load();
     } catch (e) { setError(e.message); }
   }
@@ -53,12 +60,15 @@ export default function MLOpsPage() {
   }
 
   const monitoring = data.monitoring || {};
+  const champions = data.versions.filter((item) => statusLabel(item) === "champion").length;
+  const driftEntries = Object.entries(monitoring.drift_status || {});
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold">ML Monitoring</h1>
-          <p className="text-sm text-[#8b949e]">Datasets, training, shadow evaluation, promotion, and economic performance.</p>
+          <p className="text-sm text-[#8b949e]">Champion/challenger registry, drift PSI, shadow feedback, promotion.</p>
         </div>
         <button type="button" onClick={retrain} className="rounded bg-[#238636] px-4 py-2 text-sm text-white">Retrain now</button>
       </div>
@@ -74,19 +84,54 @@ export default function MLOpsPage() {
       {loading && <p className="text-sm text-[#8b949e]">Loading…</p>}
 
       {tab === "overview" && (
-        <div className="grid gap-3 md:grid-cols-4">
-          {[
-            ["Dataset size", monitoring.dataset_size || 0],
-            ["Feedback", monitoring.feedback_total || 0],
-            ["Active models", data.versions.filter((item) => item.status === "ACTIVE").length],
-            ["Training runs", data.runs.length],
-            ...Object.entries(monitoring.tiers || {}).map(([key, value]) => [key.replaceAll("_", " "), value]),
-          ].map(([label, value]) => (
-            <div key={label} className="rounded border border-[#30363d] bg-[#161b22] p-4">
-              <div className="text-2xl font-semibold">{value}</div>
-              <div className="text-xs text-[#8b949e]">{label}</div>
+        <div className="space-y-4">
+          <div className="grid gap-3 md:grid-cols-4">
+            {[
+              ["Dataset size", monitoring.dataset_size || 0],
+              ["Training dataset", monitoring.training_dataset_size || 0],
+              ["Feedback", monitoring.feedback_total || 0],
+              ["Shadow setups", monitoring.shadow_count || 0],
+              ["Champions", champions],
+              ["Paused (drift)", driftEntries.length],
+              ["Training runs", data.runs.length],
+              ...Object.entries(monitoring.tiers || {}).map(([key, value]) => [key.replaceAll("_", " "), value]),
+            ].map(([label, value]) => (
+              <div key={label} className="rounded border border-[#30363d] bg-[#161b22] p-4">
+                <div className="text-2xl font-semibold">{value}</div>
+                <div className="text-xs text-[#8b949e]">{label}</div>
+              </div>
+            ))}
+          </div>
+
+          <div>
+            <h2 className="mb-2 text-sm font-semibold text-[#8b949e]">Champion vs latest challenger</h2>
+            <div className="space-y-2">
+              {(monitoring.champion_vs_challenger || []).map((row) => (
+                <article key={`${row.symbol}-${row.interval}-${row.trading_style}`} className="rounded border border-[#30363d] bg-[#161b22] p-3 text-sm">
+                  <div className="font-medium">{row.symbol} · {row.interval} · {row.trading_style}</div>
+                  <div className="mt-2 grid gap-2 md:grid-cols-2">
+                    <div>
+                      <div className="text-xs text-[#3fb950]">Champion #{row.champion?.id ?? "—"}</div>
+                      <div className="text-xs text-[#8b949e]">
+                        F1 {metric(row.champion?.metrics?.f1)} · PF {metric(row.champion?.metrics?.profit_factor, 2)} ·
+                        Exp {metric(row.champion?.metrics?.expectancy)} · DD {metric(row.champion?.metrics?.max_drawdown, 2)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-[#2f81f7]">Challenger #{row.challenger?.id ?? "—"}</div>
+                      <div className="text-xs text-[#8b949e]">
+                        F1 {metric(row.challenger?.metrics?.f1)} · PF {metric(row.challenger?.metrics?.profit_factor, 2)} ·
+                        Exp {metric(row.challenger?.metrics?.expectancy)} · DD {metric(row.challenger?.metrics?.max_drawdown, 2)}
+                      </div>
+                    </div>
+                  </div>
+                </article>
+              ))}
+              {!(monitoring.champion_vs_challenger || []).length && (
+                <p className="text-sm text-[#8b949e]">No champion/challenger pairs yet.</p>
+              )}
             </div>
-          ))}
+          </div>
         </div>
       )}
 
@@ -96,11 +141,11 @@ export default function MLOpsPage() {
             <thead className="text-[#8b949e]"><tr><th className="pb-2">ID</th><th>Market</th><th>Status</th><th>Precision</th><th>Recall</th><th>F1</th><th>PF</th><th>Expectancy</th><th>Sharpe</th><th>Max DD</th><th /></tr></thead>
             <tbody>{data.versions.map((row) => (
               <tr key={row.id} className="border-t border-[#30363d]">
-                <td className="py-2">{row.id}</td><td>{row.symbol} · {row.interval} · {row.trading_style}</td><td>{row.status}</td>
+                <td className="py-2">{row.id}</td><td>{row.symbol} · {row.interval} · {row.trading_style}</td><td>{statusLabel(row)}</td>
                 <td>{metric(row.precision)}</td><td>{metric(row.recall)}</td><td>{metric(row.f1)}</td>
                 <td>{metric(row.metrics?.profit_factor, 2)}</td><td>{metric(row.metrics?.expectancy)}</td>
                 <td>{metric(row.metrics?.sharpe_ratio, 2)}</td><td>{metric(row.metrics?.max_drawdown, 2)}</td>
-                <td>{row.status !== "ACTIVE" && <button type="button" onClick={() => activate(row.id)} className="text-[#2f81f7]">Activate / rollback</button>}</td>
+                <td>{statusLabel(row) !== "champion" && <button type="button" onClick={() => activate(row.id)} className="text-[#2f81f7]">Rollback / activate</button>}</td>
               </tr>
             ))}</tbody>
           </table>
@@ -153,6 +198,28 @@ export default function MLOpsPage() {
             <p className="mt-1 text-xs text-[#8b949e]">{(row.reasons || []).join("; ") || "All promotion gates passed"}</p>
           </article>
         ))}</div>
+      )}
+
+      {tab === "drift" && (
+        <div className="space-y-3">
+          {!driftEntries.length && <p className="text-sm text-[#8b949e]">No pairs currently paused for drift.</p>}
+          {driftEntries.map(([key, info]) => (
+            <article key={key} className="rounded border border-[#30363d] bg-[#161b22] p-4 text-sm">
+              <div className="flex justify-between">
+                <strong>{key}</strong>
+                <span className="text-[#f85149]">PAUSED</span>
+              </div>
+              <p className="mt-1 text-xs text-[#8b949e]">{info.reason}</p>
+              <div className="mt-2 grid gap-2 md:grid-cols-4 text-xs">
+                <div>Win rate: {metric(info.metrics?.win_rate)}</div>
+                <div>Expectancy: {metric(info.metrics?.expectancy)}</div>
+                <div>PSI: {metric(info.metrics?.psi)}</div>
+                <div>Feature: {info.metrics?.max_psi_feature || "—"}</div>
+              </div>
+              <p className="mt-2 text-xs text-[#8b949e]">Paused at {info.paused_at || "—"} · re-enable only after passing promotion</p>
+            </article>
+          ))}
+        </div>
       )}
     </div>
   );

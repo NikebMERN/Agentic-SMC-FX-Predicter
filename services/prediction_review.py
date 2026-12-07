@@ -245,6 +245,8 @@ def create_review(
     spread: float | None = None,
     execution_delay_ms: int | None = None,
     manual_notes: str | None = None,
+    is_shadow: bool = False,
+    shadow_reason: str | None = None,
 ) -> PredictionReview | None:
     db = SessionLocal()
     try:
@@ -252,7 +254,8 @@ def create_review(
         now = datetime.utcnow()
         action_key = (predicted_action or "").upper()
         trade_signal = is_trade_signal(action_key)
-        due = (now + timedelta(hours=FEEDBACK_DUE_HOURS)) if trade_signal else None
+        # Shadow rows track hypothetical rule setups; still schedule evaluation
+        due = (now + timedelta(hours=FEEDBACK_DUE_HOURS)) if trade_signal and not is_shadow else None
         evaluate_at = now + timedelta(hours=horizon_hours)
         entry = float(entry_price or 0)
         if entry <= 0 and action_key not in NON_TRADE_ACTIONS:
@@ -290,10 +293,12 @@ def create_review(
             feature_schema_version=feature_schema_version or "v1",
             predicted_at=now,
             feedback_due_at=due,
-            feedback_reminder_sent=not trade_signal,
+            feedback_reminder_sent=not trade_signal or is_shadow,
             evaluate_at=evaluate_at,
             features_json=json.dumps(features or {}),
             status="pending",
+            is_shadow=bool(is_shadow),
+            shadow_reason=shadow_reason,
         )
         db.add(row)
         db.commit()
@@ -526,10 +531,8 @@ def bulk_retrain_reviews(
     correct_only: bool = False,
     promote: bool = True,
 ) -> dict:
-    """Retrain once per symbol for selected reviews, then mark them done."""
-    from engine.data import get_data
-    from engine.model_trainer import retrain_with_feedback
-    from utils.config import INTERVAL
+    """Trigger meta-model MANUAL retrain for selected review symbols."""
+    from services.nightly_retrain import run_retrain
 
     if use_all:
         reviews_data = list_reviews(
@@ -565,18 +568,16 @@ def bulk_retrain_reviews(
 
     symbol_results = []
     errors = []
+    pairs = sorted(by_symbol.keys())
+    try:
+        batch = run_retrain(run_type="MANUAL", pairs=pairs)
+    except Exception as exc:
+        return {"error": str(exc)}
+
     for sym, sym_ids in by_symbol.items():
-        interval = DEFAULT_INTERVAL
-        for rid in sym_ids:
-            row = row_by_id.get(rid)
-            if row and row.interval:
-                interval = row.interval
-                break
         try:
-            df, source = get_data(sym, interval or INTERVAL, fetch=True)
-            result = retrain_with_feedback(sym, df, interval or INTERVAL, promote=promote)
-            if result is None:
-                errors.append(f"{sym}: not enough data")
+            if batch.get("status") == "FAILED":
+                errors.append(f"{sym}: {batch.get('error') or 'retrain failed'}")
                 continue
             for rid in sym_ids:
                 set_review_status(rid, "retrain_done")
@@ -584,9 +585,9 @@ def bulk_retrain_reviews(
                 "symbol": sym,
                 "review_ids": sym_ids,
                 "count": len(sym_ids),
-                "promoted": result.get("promoted", False),
-                "metrics": result.get("metrics"),
-                "data_source": source,
+                "promoted": int(batch.get("models_promoted") or 0) > 0,
+                "metrics": batch,
+                "data_source": "scheduled_meta",
             })
         except Exception as exc:
             log.exception("Bulk retrain failed for %s", sym)

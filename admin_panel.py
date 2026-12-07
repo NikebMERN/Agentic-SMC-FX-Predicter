@@ -27,7 +27,7 @@ import joblib
 from flask import Blueprint, jsonify, request, send_from_directory  # type: ignore
 
 from engine.data import DATA_DIR, active_provider, csv_path, get_data, normalize_symbol, validate_interval, supported_intervals
-from engine.model_trainer import MODEL_DIR, train_and_predict
+from engine.model_trainer import MODEL_DIR  # legacy artifact listing only
 from engine.pipeline import predict_symbol
 from utils import settings
 from utils.config import (
@@ -779,23 +779,23 @@ def list_models(admin_id):
 @admin_bp.route("/admin/api/models/retrain", methods=["POST"])
 @admin_required
 def retrain_model(admin_id):
+    """Trigger scheduled meta-model retrain (never trains direction RF on request)."""
     data = request.get_json(silent=True) or {}
+    pairs = None
+    raw_symbol = (data.get("symbol") or "").strip()
+    if raw_symbol:
+        try:
+            pairs = [normalize_symbol(raw_symbol)]
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
     try:
-        symbol = normalize_symbol(data.get("symbol", ""))
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
-    fetch = bool(data.get("fetch", True))
-    try:
-        df, source = get_data(symbol, INTERVAL, fetch=fetch)
-        result = train_and_predict(symbol, df, INTERVAL)
-        if result is None:
-            return jsonify({"error": f"Not enough data to train {symbol}"}), 422
-        log_admin_action(admin_id, "retrain_model", "symbol", symbol, result["metrics"])
-        log.info("Admin %s retrained %s", admin_id, symbol)
+        from services.nightly_retrain import run_retrain
+        result = run_retrain(run_type="MANUAL", pairs=pairs)
+        log_admin_action(admin_id, "retrain_model", "symbol", pairs[0] if pairs else "all", result)
+        log.info("Admin %s triggered MANUAL retrain: %s", admin_id, result.get("status"))
         return jsonify({
-            "message": f"{symbol} retrained on {result['metrics']['samples']} samples "
-                       f"({source} data)",
-            "metrics": result["metrics"],
+            "message": f"Meta-model retrain {result.get('status')}",
+            "result": result,
         })
     except Exception as exc:
         log.exception("retrain failed")
@@ -1509,7 +1509,7 @@ def list_prediction_reviews(admin_id):
 @admin_required
 def retrain_from_review(admin_id, review_id):
     from services.prediction_review import get_review, set_review_status
-    from engine.model_trainer import retrain_with_feedback
+    from services.nightly_retrain import run_retrain
 
     review = get_review(review_id)
     if not review:
@@ -1517,21 +1517,20 @@ def retrain_from_review(admin_id, review_id):
     data = request.get_json(silent=True) or {}
     promote = bool(data.get("promote", True))
     try:
-        df, source = get_data(review.symbol, review.interval or INTERVAL, fetch=True)
-        result = retrain_with_feedback(review.symbol, df, review.interval or INTERVAL, promote=promote)
-        if result is None:
-            return jsonify({"error": "Not enough data to retrain"}), 422
+        result = run_retrain(run_type="MANUAL", pairs=[review.symbol.upper()])
+        if result.get("status") in ("FAILED",):
+            return jsonify({"error": result.get("error") or "Retrain failed"}), 422
         set_review_status(review_id, "retrain_done")
         log_admin_action(admin_id, "retrain_from_review", "review", review_id, {
             "symbol": review.symbol,
             "promote": promote,
-            "metrics": result.get("metrics"),
+            "result": result,
         })
         return jsonify({
-            "message": f"Retrained {review.symbol} from review #{review_id}",
-            "promoted": result.get("promoted", False),
-            "metrics": result.get("metrics"),
-            "data_source": source,
+            "message": f"Queued meta-model retrain for {review.symbol} from review #{review_id}",
+            "promoted": int(result.get("models_promoted") or 0) > 0,
+            "metrics": result,
+            "data_source": "scheduled_meta",
         })
     except Exception as exc:
         log.exception("retrain from review failed")
@@ -1998,7 +1997,11 @@ def monitor_jobs(admin_id):
 @admin_bp.route("/admin/api/ml/monitoring")
 @admin_required
 def ml_monitoring(admin_id):
-    from db.models import DatasetVersion, ShadowEvaluation, TrainingRun
+    from db.models import DatasetVersion, PredictionReview, ShadowEvaluation, TrainingRun
+    from ml.model_registry import normalize_status
+    from services.drift_monitor import get_paused_pairs
+    from services.ml_service import get_active_model, get_challenger_model
+
     db = SessionLocal()
     try:
         tier_counts = {
@@ -2010,22 +2013,82 @@ def ml_monitoring(admin_id):
         promotions = db.query(ShadowEvaluation).order_by(ShadowEvaluation.id.desc()).limit(50).all()
         runs = db.query(TrainingRun).order_by(TrainingRun.id.desc()).limit(30).all()
         model_rows = []
+        champion_challenger = []
+        seen_pairs = set()
         for model in models:
             try:
                 metrics = json.loads(model.metrics_json or "{}")
             except json.JSONDecodeError:
                 metrics = {}
             row = _serialize(model)
+            status = normalize_status(model.status)
+            row["status"] = status
+            row["status_raw"] = model.status
+            row["is_champion"] = status == "champion" or bool(model.is_active)
             row["metrics"] = metrics
             row["feature_importance"] = metrics.get("feature_importance", [])
             row["confusion_matrix"] = metrics.get("confusion_matrix")
+            row["git_hash"] = metrics.get("git_hash")
             model_rows.append(row)
+            pair_key = (model.symbol, model.interval, model.trading_style)
+            if pair_key not in seen_pairs:
+                seen_pairs.add(pair_key)
+                champ = get_active_model(model.symbol, model.interval, model.trading_style)
+                chall = get_challenger_model(model.symbol, model.interval, model.trading_style)
+                champ_m = {}
+                chall_m = {}
+                if champ and champ.metrics_json:
+                    try:
+                        champ_m = json.loads(champ.metrics_json)
+                    except json.JSONDecodeError:
+                        champ_m = {}
+                if chall and chall.metrics_json:
+                    try:
+                        chall_m = json.loads(chall.metrics_json)
+                    except json.JSONDecodeError:
+                        chall_m = {}
+                champion_challenger.append({
+                    "symbol": model.symbol,
+                    "interval": model.interval,
+                    "trading_style": model.trading_style,
+                    "champion": {
+                        "id": champ.id if champ else None,
+                        "metrics": champ_m,
+                        "status": normalize_status(champ.status) if champ else None,
+                    },
+                    "challenger": {
+                        "id": chall.id if chall else None,
+                        "metrics": chall_m,
+                        "status": normalize_status(chall.status) if chall else None,
+                    },
+                })
+
+        shadow_count = db.query(PredictionReview).filter(PredictionReview.is_shadow.is_(True)).count()
+        training_ready = db.query(TrainingRecord).filter(
+            TrainingRecord.admin_status == "APPROVED",
+            TrainingRecord.dataset_tier.in_(("APPROVED", "GOLD")),
+        ).count()
+        paused = get_paused_pairs()
+        drift_status = {
+            key: {
+                "paused": True,
+                "reason": info.get("reason"),
+                "paused_at": info.get("paused_at"),
+                "metrics": info.get("metrics") or {},
+            }
+            for key, info in paused.items()
+        }
+
         return jsonify({
             "dataset_size": sum(tier_counts.values()),
             "feedback_total": db.query(UserFeedback).count(),
+            "training_dataset_size": training_ready,
+            "shadow_count": shadow_count,
             "tiers": tier_counts,
             "datasets": [_serialize(row) for row in datasets],
             "models": model_rows,
+            "champion_vs_challenger": champion_challenger,
+            "drift_status": drift_status,
             "training_history": [_serialize(row) for row in runs],
             "promotion_history": [{
                 **_serialize(row),

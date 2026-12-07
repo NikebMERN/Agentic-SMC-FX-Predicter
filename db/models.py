@@ -213,7 +213,7 @@ class ModelVersion(Base):
     win_rate = Column(Float, nullable=True)
     accepted_signal_count = Column(Integer, default=0)
     rejected_signal_count = Column(Integer, default=0)
-    status = Column(String(16), default='CANDIDATE', nullable=False, index=True)
+    status = Column(String(16), default='challenger', nullable=False, index=True)
     promoted_from_version_id = Column(Integer, ForeignKey('model_versions.id', ondelete='SET NULL'), nullable=True)
     promoted_at = Column(DateTime, nullable=True)
     val_accuracy = Column(Float, default=0.0)
@@ -278,6 +278,8 @@ class SignalOutcome(Base):
     max_favorable_excursion = Column(Float, nullable=True)
     max_adverse_excursion = Column(Float, nullable=True)
     meta_label = Column(Integer, nullable=True)
+    r_multiple = Column(Float, nullable=True)
+    hold_hours = Column(Float, nullable=True)
     verified_at = Column(DateTime, default=datetime.utcnow)
 
     prediction = relationship("PredictionReview", back_populates="signal_outcome")
@@ -392,6 +394,8 @@ class PredictionReview(Base):
     was_correct = Column(Boolean, nullable=True)
     features_json = Column(Text, nullable=True)
     status = Column(String(24), default='pending', nullable=False, index=True)
+    is_shadow = Column(Boolean, default=False, nullable=False, index=True)
+    shadow_reason = Column(String(64), nullable=True)
     evaluated_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
 

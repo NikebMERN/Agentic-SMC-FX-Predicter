@@ -156,6 +156,8 @@ def _migrate_schema(engine):
             "spread": "ALTER TABLE prediction_reviews ADD COLUMN spread FLOAT",
             "execution_delay_ms": "ALTER TABLE prediction_reviews ADD COLUMN execution_delay_ms INTEGER",
             "manual_notes": "ALTER TABLE prediction_reviews ADD COLUMN manual_notes TEXT",
+            "is_shadow": "ALTER TABLE prediction_reviews ADD COLUMN is_shadow BOOLEAN NOT NULL DEFAULT 0",
+            "shadow_reason": "ALTER TABLE prediction_reviews ADD COLUMN shadow_reason VARCHAR(64)",
         },
         "model_versions": {
             "display_name": "ALTER TABLE model_versions ADD COLUMN display_name VARCHAR(64)",
@@ -177,10 +179,17 @@ def _migrate_schema(engine):
             "win_rate": "ALTER TABLE model_versions ADD COLUMN win_rate FLOAT",
             "accepted_signal_count": "ALTER TABLE model_versions ADD COLUMN accepted_signal_count INTEGER NOT NULL DEFAULT 0",
             "rejected_signal_count": "ALTER TABLE model_versions ADD COLUMN rejected_signal_count INTEGER NOT NULL DEFAULT 0",
-            "status": "ALTER TABLE model_versions ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT 'CANDIDATE'",
+            "status": "ALTER TABLE model_versions ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT 'challenger'",
             "promoted_from_version_id": "ALTER TABLE model_versions ADD COLUMN promoted_from_version_id INTEGER",
             "promoted_at": "ALTER TABLE model_versions ADD COLUMN promoted_at DATETIME",
             "created_at": "ALTER TABLE model_versions ADD COLUMN created_at DATETIME",
+        },
+        "signal_outcomes": {
+            "r_multiple": "ALTER TABLE signal_outcomes ADD COLUMN r_multiple FLOAT",
+            "hold_hours": "ALTER TABLE signal_outcomes ADD COLUMN hold_hours FLOAT",
+            "meta_label": "ALTER TABLE signal_outcomes ADD COLUMN meta_label INTEGER",
+            "max_favorable_excursion": "ALTER TABLE signal_outcomes ADD COLUMN max_favorable_excursion FLOAT",
+            "max_adverse_excursion": "ALTER TABLE signal_outcomes ADD COLUMN max_adverse_excursion FLOAT",
         },
         "user_feedback": {
             "trade_entry": "ALTER TABLE user_feedback ADD COLUMN trade_entry VARCHAR(16)",
@@ -225,13 +234,24 @@ def _migrate_schema(engine):
         if "model_versions" in tables:
             existing = {c["name"] for c in inspector.get_columns("model_versions")}
             if "status" in existing:
+                # Legacy → champion/challenger/retired vocabulary
                 conn.execute(text(
-                    "UPDATE model_versions SET status='ACTIVE' WHERE is_active=1 "
+                    "UPDATE model_versions SET status='champion' WHERE is_active=1 "
+                    "AND (status IS NULL OR status IN ('CANDIDATE','ACTIVE','champion'))"
+                ))
+                conn.execute(text(
+                    "UPDATE model_versions SET status='retired' WHERE is_active=0 "
+                    "AND status IN ('ACTIVE')"
+                ))
+                conn.execute(text(
+                    "UPDATE model_versions SET status='challenger' WHERE is_active=0 "
                     "AND (status IS NULL OR status='CANDIDATE')"
                 ))
                 conn.execute(text(
-                    "UPDATE model_versions SET status='ARCHIVED' WHERE is_active=0 "
-                    "AND (status IS NULL OR status='CANDIDATE')"
+                    "UPDATE model_versions SET status='retired' WHERE status IN ('ARCHIVED','DISCARDED')"
+                ))
+                conn.execute(text(
+                    "UPDATE model_versions SET status='champion' WHERE status='ACTIVE'"
                 ))
 
         if "user_feedback" in tables:
@@ -1165,6 +1185,24 @@ def cmd_backtest(args) -> int:
     return 0
 
 
+def cmd_model_rollback(args) -> int:
+    """Restore a prior model version as champion."""
+    from services.ml_service import rollback_to_version, get_active_model
+
+    symbol = (args.symbol or "").upper()
+    version_id = int(args.version)
+    ok = rollback_to_version(version_id)
+    if not ok:
+        log.error("Rollback failed for version %s", version_id)
+        return 1
+    if symbol:
+        champ = get_active_model(symbol, args.interval or "5min", args.style or "intraday")
+        print(f"Champion for {symbol}: version {champ.id if champ else version_id}")
+    else:
+        print(f"Rolled back — version {version_id} is now champion")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="SmartFlow AI - SMC/ICT forex signal platform")
     sub = parser.add_subparsers(dest="command")
@@ -1208,6 +1246,11 @@ def main():
         help="trade profile (default: intraday)",
     )
     p_backtest.add_argument("--interval", default=None, help="override candle interval")
+    p_rollback = sub.add_parser("model-rollback", help="restore a model version as champion")
+    p_rollback.add_argument("symbol", help="pair symbol, e.g. EURUSD")
+    p_rollback.add_argument("--version", type=int, required=True, help="model_versions.id to restore")
+    p_rollback.add_argument("--interval", default="5min")
+    p_rollback.add_argument("--style", default="intraday")
     p_dev = sub.add_parser("dev", help="run everything + Vite admin dev server (:5174)")
     p_dev.add_argument("--no-build", action="store_true", help="skip production admin build")
 
@@ -1257,6 +1300,8 @@ def main():
         sys.exit(cmd_backup())
     elif args.command == "backtest":
         sys.exit(cmd_backtest(args))
+    elif args.command == "model-rollback":
+        sys.exit(cmd_model_rollback(args))
     elif args.command == "build-admin":
         from scripts.frontend import build_admin_frontend
         ok = build_admin_frontend(force=True)

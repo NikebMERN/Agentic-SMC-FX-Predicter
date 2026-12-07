@@ -3,10 +3,12 @@
 
 predict_symbol("EURUSD") does, in order:
   1. Pull the latest CSV for that pair (live fetch, cache fallback).
-  2. Detect every VALID SMC + ICT signal on that data.
-  3. Train the pair's model on that same data, fresh.
-  4. Aggregate both strategies + the model into one decision
+  2. Detect every VALID SMC + ICT signal on that data (top-down MTF).
+  3. Load the current CHAMPION meta-model (never trains on request).
+  4. Aggregate rules + calibrated P(win) into one decision
      (BUY / SELL / NO_TRADE with entry, SL, TP and reasoning).
+
+Training runs on the nightly/weekly scheduler (or admin MANUAL trigger).
 
 on_progress(stage, message) lets callers (SSE endpoint, Telegram bot,
 CLI) stream status while the pipeline runs.

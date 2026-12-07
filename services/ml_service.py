@@ -1,16 +1,24 @@
-"""Active meta-model lookup and prediction."""
+"""Champion meta-model lookup, prediction, promote, and rollback."""
 from __future__ import annotations
 
 import json
 from datetime import datetime
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 from db.models import ModelVersion
 from db.session import SessionLocal
-from ml.model_registry import load_bundle, save_bundle
+from ml.model_registry import (
+    CHAMPION_STATUSES,
+    CHALLENGER_STATUSES,
+    STATUS_CHALLENGER,
+    STATUS_CHAMPION,
+    STATUS_RETIRED,
+    load_bundle,
+    normalize_status,
+    save_bundle,
+)
 from ml.predict_quality import predict_quality
-from ml.train_model import train_candidate
 from schemas.meta_feature_schema import MetaFeatureSnapshot
 from utils.logger import get_logger
 
@@ -18,6 +26,35 @@ log = get_logger("services.ml_service")
 
 
 def get_active_model(
+    symbol: str,
+    interval: str,
+    trading_style: str = "intraday",
+) -> ModelVersion | None:
+    """Return the current champion for the pair/style."""
+    db = SessionLocal()
+    try:
+        return (
+            db.query(ModelVersion)
+            .filter(
+                ModelVersion.symbol == symbol.upper(),
+                ModelVersion.interval == interval,
+                ModelVersion.trading_style == trading_style,
+                or_(
+                    ModelVersion.status.in_(list(CHAMPION_STATUSES)),
+                    ModelVersion.is_active.is_(True),
+                ),
+            )
+            .order_by(
+                func.coalesce(ModelVersion.promoted_at, datetime(1970, 1, 1)).desc(),
+                ModelVersion.id.desc(),
+            )
+            .first()
+        )
+    finally:
+        db.close()
+
+
+def get_challenger_model(
     symbol: str,
     interval: str,
     trading_style: str = "intraday",
@@ -30,12 +67,9 @@ def get_active_model(
                 ModelVersion.symbol == symbol.upper(),
                 ModelVersion.interval == interval,
                 ModelVersion.trading_style == trading_style,
-                ModelVersion.status == "ACTIVE",
+                ModelVersion.status.in_(list(CHALLENGER_STATUSES)),
             )
-            .order_by(
-                func.coalesce(ModelVersion.promoted_at, datetime(1970, 1, 1)).desc(),
-                ModelVersion.id.desc(),
-            )
+            .order_by(ModelVersion.id.desc())
             .first()
         )
     finally:
@@ -46,10 +80,11 @@ def load_active_bundle(symbol: str, interval: str, trading_style: str = "intrada
     row = get_active_model(symbol, interval, trading_style)
     if not row:
         return None
-    bundle = load_bundle(row.id)
+    bundle = load_bundle(row.id, symbol=row.symbol, interval=row.interval, model_path=row.path or None)
     if bundle:
         bundle["version_id"] = row.id
         bundle["model_version"] = row
+        bundle["status"] = normalize_status(row.status)
     return bundle
 
 
@@ -82,8 +117,13 @@ def save_candidate_version(
     training_record_count: int = 0,
     training_data_start: datetime | None = None,
     training_data_end: datetime | None = None,
-    status: str = "CANDIDATE",
+    status: str = STATUS_CHALLENGER,
+    feature_baseline: dict | None = None,
 ) -> ModelVersion | None:
+    status = normalize_status(status)
+    if status == STATUS_CHAMPION:
+        # New saves are always challengers unless explicitly promoted later
+        status = STATUS_CHALLENGER
     db = SessionLocal()
     try:
         row = ModelVersion(
@@ -108,6 +148,7 @@ def save_candidate_version(
             samples=metrics.get("samples", training_record_count),
             metrics_json=json.dumps(metrics),
             trained_at=datetime.utcnow(),
+            is_active=False,
         )
         db.add(row)
         db.commit()
@@ -120,9 +161,34 @@ def save_candidate_version(
             calibrator=train_result["calibrator"],
             feature_names=train_result["feature_names"],
             metrics=metrics,
+            symbol=symbol,
+            interval=interval,
+            train_window={
+                "start": training_data_start.isoformat() if training_data_start else None,
+                "end": training_data_end.isoformat() if training_data_end else None,
+                "record_count": training_record_count,
+            },
+            extra_meta={
+                "trading_style": trading_style,
+                "model_type": model_type,
+                "feature_schema_version": row.feature_schema_version,
+                "rule_engine_version": row.rule_engine_version,
+                "status": status,
+                "feature_baseline": feature_baseline or {},
+            },
         )
         row.path = paths["model_path"]
-        row.calibrator_path = paths["calibrator_path"]
+        row.calibrator_path = paths.get("calibrator_path")
+        # Persist git hash into metrics_json for admin/monitoring
+        try:
+            meta_path = paths.get("meta_path")
+            if meta_path:
+                with open(meta_path, encoding="utf-8") as fh:
+                    meta = json.load(fh)
+                metrics = {**metrics, "git_hash": meta.get("git_hash")}
+                row.metrics_json = json.dumps(metrics)
+        except Exception:
+            pass
         db.commit()
         db.refresh(row)
         return row
@@ -135,6 +201,7 @@ def save_candidate_version(
 
 
 def promote_version(version_id: int) -> bool:
+    """Atomic champion swap: previous champion → retired, candidate → champion."""
     db = SessionLocal()
     try:
         candidate = db.query(ModelVersion).filter(ModelVersion.id == version_id).first()
@@ -146,20 +213,78 @@ def promote_version(version_id: int) -> bool:
                 ModelVersion.symbol == candidate.symbol,
                 ModelVersion.interval == candidate.interval,
                 ModelVersion.trading_style == candidate.trading_style,
-                ModelVersion.status == "ACTIVE",
+                or_(
+                    ModelVersion.status.in_(list(CHAMPION_STATUSES)),
+                    ModelVersion.is_active.is_(True),
+                ),
             )
             .all()
         )
+        previous_id = None
         for row in active_rows:
-            row.status = "ARCHIVED"
+            if row.id == candidate.id:
+                continue
+            row.status = STATUS_RETIRED
             row.is_active = False
-        candidate.status = "ACTIVE"
+            previous_id = row.id
+        candidate.status = STATUS_CHAMPION
         candidate.is_active = True
         candidate.promoted_at = datetime.utcnow()
+        if previous_id:
+            candidate.promoted_from_version_id = previous_id
+        symbol = candidate.symbol
+        interval = candidate.interval
+        style = candidate.trading_style
         db.commit()
+        log.info(
+            "Promoted version %s to champion for %s/%s/%s (from %s)",
+            version_id, symbol, interval, style, previous_id,
+        )
+        # Re-enable trading only after a passing promotion
+        try:
+            from services.drift_monitor import unpause_pair
+            unpause_pair(symbol, interval, style)
+        except Exception:
+            log.debug("Unpause after promote skipped", exc_info=True)
         return True
     except Exception:
         log.exception("Promote failed for version %s", version_id)
+        db.rollback()
+        return False
+    finally:
+        db.close()
+
+
+def rollback_to_version(version_id: int) -> bool:
+    """Restore a retired/prior version as champion."""
+    db = SessionLocal()
+    try:
+        target = db.query(ModelVersion).filter(ModelVersion.id == version_id).first()
+        if not target:
+            return False
+    finally:
+        db.close()
+    return promote_version(version_id)
+
+
+def retire_version(version_id: int, reason: str | None = None) -> bool:
+    db = SessionLocal()
+    try:
+        row = db.query(ModelVersion).filter(ModelVersion.id == version_id).first()
+        if not row:
+            return False
+        row.status = STATUS_RETIRED
+        row.is_active = False
+        if reason:
+            try:
+                metrics = json.loads(row.metrics_json or "{}")
+            except json.JSONDecodeError:
+                metrics = {}
+            metrics["retire_reason"] = reason
+            row.metrics_json = json.dumps(metrics)
+        db.commit()
+        return True
+    except Exception:
         db.rollback()
         return False
     finally:
@@ -189,6 +314,7 @@ def _serialize_version(row: ModelVersion) -> dict:
         metrics = json.loads(row.metrics_json) if row.metrics_json else {}
     except (json.JSONDecodeError, TypeError):
         metrics = {}
+    status = normalize_status(row.status)
     return {
         "id": row.id,
         "name": row.display_name or _default_display_name(row.id),
@@ -196,8 +322,10 @@ def _serialize_version(row: ModelVersion) -> dict:
         "interval": row.interval,
         "trading_style": row.trading_style,
         "model_type": row.model_type,
-        "status": row.status,
-        "is_active": row.is_active,
+        "status": status,
+        "status_raw": row.status,
+        "is_active": row.is_active or status == STATUS_CHAMPION,
+        "is_champion": status == STATUS_CHAMPION,
         "walk_forward_score": row.walk_forward_score,
         "precision": row.precision,
         "recall": row.recall,
@@ -206,9 +334,12 @@ def _serialize_version(row: ModelVersion) -> dict:
         "win_rate": row.win_rate,
         "samples": row.samples,
         "val_accuracy": row.val_accuracy,
+        "promoted_from_version_id": row.promoted_from_version_id,
         "promoted_at": row.promoted_at.isoformat() if row.promoted_at else None,
         "created_at": row.created_at.isoformat() if row.created_at else None,
+        "path": row.path,
         "metrics": metrics,
+        "git_hash": metrics.get("git_hash"),
     }
 
 

@@ -193,19 +193,14 @@ def get_model_candidates(symbol: str | None = None, interval: str = "60min") -> 
 
 
 def promote_model_version(version_id: int) -> ModelVersion | None:
+    """Thin wrapper — canonical promote lives in services.ml_service."""
+    from services.ml_service import promote_version
+
+    if not promote_version(version_id):
+        return None
     db = SessionLocal()
     try:
-        row = db.query(ModelVersion).filter(ModelVersion.id == version_id).first()
-        if not row:
-            return None
-        db.query(ModelVersion).filter(
-            ModelVersion.symbol == row.symbol,
-            ModelVersion.interval == row.interval,
-        ).update({ModelVersion.is_active: False}, synchronize_session=False)
-        row.is_active = True
-        db.commit()
-        db.refresh(row)
-        return row
+        return db.query(ModelVersion).filter(ModelVersion.id == version_id).first()
     finally:
         db.close()
 

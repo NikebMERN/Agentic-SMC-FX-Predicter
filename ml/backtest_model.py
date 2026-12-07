@@ -1,14 +1,16 @@
-"""Walk-forward backtest aggregation for meta-models."""
-from __future__ import annotations
+"""Walk-forward backtest aggregation for meta-models.
 
-from datetime import datetime
+Persists the exact calibrator from the latest (or best) OOS-validated fold —
+never a second full-dataset refit after walk-forward.
+"""
+from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 from sklearn.metrics import brier_score_loss, f1_score, precision_score, recall_score
 
 from ml.train_model import train_candidate
-from ml.walk_forward import WalkForwardWindow, generate_windows
+from ml.walk_forward import generate_windows
 
 
 def run_walk_forward_backtest(
@@ -17,24 +19,30 @@ def run_walk_forward_backtest(
     model_type: str = "RANDOM_FOREST",
     accept_threshold: float = 0.6,
 ) -> dict:
-    """records: [{date, features: dict, label: 0|1}, ...]"""
+    """records: [{date, features: dict, label: 0|1, risk_reward?, weight?}, ...]
+
+    Returns aggregate OOS metrics plus `validated_artifact` — the train_candidate
+    result from the best OOS fold (by test F1), falling back to the latest fold.
+    """
     if len(records) < 30:
-        return {"windows": 0, "passed": False, "reason": "insufficient_data"}
+        return {"windows": 0, "passed": False, "reason": "insufficient_data", "validated_artifact": None}
 
     df = pd.DataFrame(records)
     df["date"] = pd.to_datetime(df["date"])
-    df = df.sort_values("date")
+    df = df.sort_values("date").reset_index(drop=True)
     start, end = df["date"].min().to_pydatetime(), df["date"].max().to_pydatetime()
     windows = generate_windows(start, end)
     if not windows:
-        return {"windows": 0, "passed": False, "reason": "no_windows"}
+        return {"windows": 0, "passed": False, "reason": "no_windows", "validated_artifact": None}
 
     feature_cols = list(records[0]["features"].keys())
     for col in feature_cols:
-        df[col] = df["features"].apply(lambda f: f.get(col, 0))
+        df[col] = df["features"].apply(lambda f, c=col: f.get(c, 0))
 
     all_y, all_p, all_returns, accepted = [], [], [], 0
     window_metrics = []
+    fold_artifacts: list[tuple[float, dict]] = []
+    latest_artifact = None
 
     for win in windows:
         train_mask = (df["date"] >= win.train_start) & (df["date"] < win.train_end)
@@ -46,15 +54,24 @@ def run_walk_forward_backtest(
 
         X_train = train_df[feature_cols]
         y_train = train_df["label"].astype(int)
-        result = train_candidate(X_train, y_train, model_type=model_type, val_fraction=0.15)
+        w_train = None
+        if "weight" in train_df.columns:
+            w_train = train_df["weight"].astype(float).to_numpy()
+
+        result = train_candidate(
+            X_train, y_train, model_type=model_type, sample_weight=w_train, val_fraction=0.15,
+        )
         if not result:
             continue
 
         cal = result["calibrator"]
-        X_test = test_df[feature_cols]
+        # Align test columns to the features the calibrator was fit on
+        used_features = result.get("feature_names") or feature_cols
+        X_test = test_df.reindex(columns=used_features, fill_value=0.0)
         y_test = test_df["label"].astype(int)
         proba = cal.predict_proba(X_test)[:, 1]
         preds = (proba >= 0.5).astype(int)
+        fold_f1 = float(f1_score(y_test, preds, zero_division=0))
         accepted += int((proba >= accept_threshold).sum())
         all_y.extend(y_test.tolist())
         all_p.extend(proba.tolist())
@@ -67,11 +84,20 @@ def run_walk_forward_backtest(
             "test_start": win.test_start.isoformat(),
             "test_end": win.test_end.isoformat(),
             "precision": float(precision_score(y_test, preds, zero_division=0)),
-            "f1": float(f1_score(y_test, preds, zero_division=0)),
+            "f1": fold_f1,
         })
+        fold_artifacts.append((fold_f1, result))
+        latest_artifact = result
 
     if not all_y:
-        return {"windows": 0, "passed": False, "reason": "no_valid_windows"}
+        return {"windows": 0, "passed": False, "reason": "no_valid_windows", "validated_artifact": None}
+
+    # Prefer best OOS fold by F1; fall back to latest validated fold
+    if fold_artifacts:
+        best_f1, best_artifact = max(fold_artifacts, key=lambda item: item[0])
+        validated = best_artifact if best_f1 >= 0 else latest_artifact
+    else:
+        validated = latest_artifact
 
     y_arr = np.array(all_y)
     p_arr = np.array(all_p)
@@ -104,5 +130,6 @@ def run_walk_forward_backtest(
         "max_drawdown": float(drawdown.max()) if len(drawdown) else 0.0,
         "sharpe_ratio": sharpe,
         "window_metrics": window_metrics,
+        "validated_artifact": validated,
         "passed": True,
     }

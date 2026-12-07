@@ -1,4 +1,4 @@
-"""Compare candidate vs active model for auto-promotion."""
+"""Compare challenger vs champion for auto-promotion."""
 from __future__ import annotations
 
 import json
@@ -12,6 +12,7 @@ DEFAULT_GATE = {
     "min_f1": 0.40,
     "max_brier_score": 0.30,
     "min_samples": 50,
+    "min_trades": 30,
     "min_improvement_f1": 0.02,
     "min_improvement_precision": 0.01,
     "min_profit_factor": 1.10,
@@ -19,6 +20,10 @@ DEFAULT_GATE = {
     "min_sharpe_ratio": 0.25,
     "max_drawdown": 20.0,
     "min_win_rate_improvement": 0.01,
+    # Challenger must beat champion on these OOS metrics when a champion exists
+    "require_beat_champion_expectancy": True,
+    "require_beat_champion_profit_factor": True,
+    "require_beat_champion_drawdown": True,
 }
 
 
@@ -50,8 +55,6 @@ def evaluate_promotion(
     gate = gate or get_promotion_gate()
     reasons: list[str] = []
     passed = True
-    # Nightly intraday challengers may auto-promote when they beat the champion
-    # on expectancy / profit factor / drawdown even if the global flag is off.
     if allow_auto_promote is None:
         allow_auto_promote = False
 
@@ -74,6 +77,16 @@ def evaluate_promotion(
     if samples < gate["min_samples"]:
         passed = False
         reasons.append(f"samples {samples} < {gate['min_samples']}")
+
+    trades = int(
+        candidate_metrics.get("accepted_signals")
+        or candidate_metrics.get("n_trades")
+        or candidate_metrics.get("total_signals")
+        or 0
+    )
+    if trades < int(gate.get("min_trades", 0)):
+        passed = False
+        reasons.append(f"trades {trades} < {gate['min_trades']}")
 
     for key, minimum in (
         ("profit_factor", gate["min_profit_factor"]),
@@ -105,6 +118,27 @@ def evaluate_promotion(
             reasons.append(
                 f"win_rate improvement {win_rate_gain:.3f} < {gate['min_win_rate_improvement']}"
             )
+
+        # Latest OOS expectancy / PF / DD must beat champion
+        if gate.get("require_beat_champion_expectancy", True):
+            c_exp = candidate_metrics.get("expectancy")
+            a_exp = active_metrics.get("expectancy")
+            if c_exp is not None and a_exp is not None and c_exp <= a_exp:
+                passed = False
+                reasons.append(f"expectancy {c_exp} <= champion {a_exp}")
+        if gate.get("require_beat_champion_profit_factor", True):
+            c_pf = candidate_metrics.get("profit_factor")
+            a_pf = active_metrics.get("profit_factor")
+            if c_pf is not None and a_pf is not None and c_pf <= a_pf:
+                passed = False
+                reasons.append(f"profit_factor {c_pf} <= champion {a_pf}")
+        if gate.get("require_beat_champion_drawdown", True):
+            c_dd = candidate_metrics.get("max_drawdown")
+            a_dd = active_metrics.get("max_drawdown")
+            if c_dd is not None and a_dd is not None and c_dd > a_dd:
+                passed = False
+                reasons.append(f"max_drawdown {c_dd} worse than champion {a_dd}")
+
         candidate_n = int(candidate_metrics.get("total_signals") or candidate_metrics.get("samples") or 0)
         active_n = int(active_metrics.get("total_signals") or active_metrics.get("samples") or 0)
         candidate_rate = float(candidate_metrics.get("win_rate") or 0)
@@ -129,4 +163,5 @@ def evaluate_promotion(
         "passed": passed,
         "reasons": reasons,
         "gate": gate,
+        "discard": not passed,
     }
