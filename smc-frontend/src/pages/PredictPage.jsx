@@ -244,8 +244,10 @@ export default function PredictPage() {
 
   const d = result?.decision;
   const pred = result?.prediction;
+  const signal = result?.signal;
   const scores = d?.component_scores || {};
   const mtfCtx = result?.mtf;
+  const confBreak = signal?.confidence_breakdown || pred?.confidenceBreakdown || {};
 
   return (
     <ApprovedRoute>
@@ -330,7 +332,72 @@ export default function PredictPage() {
             {pred?.entryPlan && (
               <p className="mt-1 text-xs text-slate-400">
                 Invalidation: {pred.entryPlan.invalidationPrice ?? "—"} · Target: {pred.entryPlan.targetLiquidityPrice ?? "—"}
+                {pred.entryPlan.tp1 != null && ` · TP1 ${pred.entryPlan.tp1}`}
+                {pred.entryPlan.tp2 != null && ` · TP2 ${pred.entryPlan.tp2}`}
               </p>
+            )}
+            {signal && (
+              <div className="mt-3 rounded border border-slate-700 bg-slate-950/50 p-3 text-sm">
+                <p className="font-medium text-slate-200">
+                  Setup: {signal.setup_name || signal.setup_id} · Tier {signal.tier} · Calibrated {signal.confidence}%
+                  {signal.sample_size != null && ` · n=${signal.sample_size}`}
+                </p>
+                {signal.zone && (
+                  <p className="text-xs text-slate-400">
+                    Zone {signal.zone.low} – {signal.zone.high}
+                    {signal.entry != null && ` · Entry ${signal.entry}`}
+                    {signal.sl != null && ` · SL ${signal.sl}`}
+                    {signal.tp1 != null && ` · TP1 ${signal.tp1}`}
+                    {signal.tp2 != null && ` · TP2 ${signal.tp2}`}
+                  </p>
+                )}
+                {signal.lot_size != null && (
+                  <p className="text-xs text-slate-400">
+                    Lots {signal.lot_size} · Risk {signal.risk_pct}% (${signal.risk_money}) · RR {signal.rr ?? "—"}
+                    {signal.mtf_alignment != null && ` · MTF ${(Number(signal.mtf_alignment) * 100).toFixed(0)}%`}
+                  </p>
+                )}
+                {Object.keys(confBreak).length > 0 && (
+                  <div className="mt-2 grid grid-cols-2 gap-1 text-xs text-slate-400 sm:grid-cols-4">
+                    {Object.entries(confBreak).map(([k, v]) => (
+                      <div key={k}>{k}: {(Number(v) * 100).toFixed(0)}%</div>
+                    ))}
+                  </div>
+                )}
+                {signal.history && (
+                  <div className="mt-2 text-xs text-slate-400">
+                    <div className="uppercase tracking-wide text-slate-500">History (90d similar)</div>
+                    <p>
+                      n={signal.history.n ?? 0}
+                      {signal.history.win_rate != null && ` · WR ${(Number(signal.history.win_rate) * 100).toFixed(0)}%`}
+                      {signal.history.avg_r != null && ` · avg R ${Number(signal.history.avg_r).toFixed(2)}`}
+                      {signal.history.history_score != null && ` · score ${(Number(signal.history.history_score) * 100).toFixed(0)}%`}
+                    </p>
+                    {signal.history.note && (
+                      <p className="mt-1 text-amber-400">{signal.history.note}</p>
+                    )}
+                  </div>
+                )}
+                {signal.news && (
+                  <div className="mt-2 text-xs text-slate-400">
+                    <div className="uppercase tracking-wide text-slate-500">
+                      News · risk {(Number(signal.news.risk || 0) * 100).toFixed(0)}% · bias {signal.news.bias || "neutral"}
+                    </div>
+                    {(signal.news.items || []).length > 0 && (
+                      <ul className="list-inside list-disc">
+                        {signal.news.items.slice(0, 4).map((n, i) => (
+                          <li key={i}>{n.title || n.event} ({n.impact})</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+                {signal.warnings?.length > 0 && (
+                  <ul className="mt-1 list-inside list-disc text-xs text-amber-400">
+                    {signal.warnings.slice(0, 3).map((w, i) => <li key={i}>{w}</li>)}
+                  </ul>
+                )}
+              </div>
             )}
             {pred?.invalidReasons?.length > 0 && (
               <ul className="mt-2 list-inside list-disc text-xs text-amber-400/90">

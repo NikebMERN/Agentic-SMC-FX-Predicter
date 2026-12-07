@@ -75,6 +75,8 @@ services:
           type: keyvalue
           name: smartflow-cache
           property: connectionString
+      - key: FINNHUB_API_KEY
+        sync: false
       - key: SENTRY_DSN
         sync: false
       - key: SYSTEM_RESTART_WEBHOOK
@@ -122,6 +124,8 @@ services:
       - key: OANDA_API_KEY
         sync: false
       - key: ALPHA_VANTAGE_API_KEY
+        sync: false
+      - key: FINNHUB_API_KEY
         sync: false
       - key: ARTIFACT_S3_BUCKET
         sync: false
@@ -214,6 +218,8 @@ services:
       - key: OANDA_API_KEY
         sync: false
       - key: ALPHA_VANTAGE_API_KEY
+        sync: false
+      - key: FINNHUB_API_KEY
         sync: false
       - key: ARTIFACT_S3_BUCKET
         sync: false

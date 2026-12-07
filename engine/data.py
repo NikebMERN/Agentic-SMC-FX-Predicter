@@ -63,9 +63,11 @@ OANDA_GRANULARITY = {
     "240min": "H4",
     "daily": "D",
     "day": "D",
+    "weekly": "W",
+    "week": "W",
 }
 
-# LTF -> HTF mapping for bias context (intraday: M5→M15, M1→M5)
+# LTF -> HTF mapping for bias context (intraday: M5→M15, M1→M5; swing includes W1)
 HTF_INTERVAL_MAP = {
     "1min": "5min",
     "5min": "15min",
@@ -73,8 +75,10 @@ HTF_INTERVAL_MAP = {
     "30min": "60min",
     "60min": "240min",
     "240min": "daily",
-    "daily": "daily",
-    "day": "daily",
+    "daily": "weekly",
+    "day": "weekly",
+    "weekly": "weekly",
+    "week": "weekly",
 }
 
 
@@ -162,6 +166,8 @@ RESAMPLE_FALLBACKS = {
     "240min": (("60min", "240min"),),
     "daily": (("240min", "1D"), ("60min", "1D")),
     "day": (("240min", "1D"), ("60min", "1D")),
+    "weekly": (("daily", "W"), ("240min", "W")),
+    "week": (("daily", "W"), ("240min", "W")),
 }
 
 # When only a coarser cache exists (common in tests / cache-only), reuse it as a

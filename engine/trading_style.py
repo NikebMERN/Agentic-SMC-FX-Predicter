@@ -20,7 +20,7 @@ _BASE_STYLE_LADDERS: dict[str, dict[str, list[str]]] = {
         "execution": ["5min", "1min"],
     },
     "swing": {
-        "parent": ["daily", "240min"],
+        "parent": ["weekly", "daily", "240min"],
         "structure": ["60min"],
         "setup": ["60min"],
         "execution": ["30min", "15min"],
@@ -31,6 +31,8 @@ VALID_STYLES = frozenset(_BASE_STYLE_LADDERS.keys())
 
 # Human-readable labels for API / UI
 TF_LABELS = {
+    "weekly": "W1",
+    "week": "W1",
     "daily": "Daily",
     "240min": "4H",
     "60min": "1H",

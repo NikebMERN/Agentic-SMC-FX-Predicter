@@ -239,11 +239,25 @@ def run_backtest(
         max_drawdown = max(max_drawdown, dd)
         day_trade_counts[day_key] = day_trade_counts.get(day_key, 0) + 1
 
+        # Prefer named core setup when available; fall back to legacy action label.
+        setup_id = "legacy.confluence"
+        try:
+            from core.patterns.catalog import best_setup
+
+            analysis_for_setup = dict(analysis)
+            analysis_for_setup.setdefault("last_close", float(window["Close"].iloc[-1]))
+            named = best_setup(analysis_for_setup)
+            if named is not None:
+                setup_id = named.setup_id
+        except Exception:
+            pass
+
         trades.append({
             "outcome": outcome,
             "rr": round(float(decision.get("risk_reward") or 0), 2),
             "r_multiple": round(r_multiple, 4),
             "action": action,
+            "setup_id": setup_id,
             "hold_bars": hold_bars,
             "hold_hours": round(hold_bars * bar_minutes / 60.0, 3),
             "lots": lots,
@@ -264,11 +278,35 @@ def run_backtest(
     active_days = max(1, len(day_trade_counts))
     trades_per_day = round(total / active_days, 3)
 
+    setup_reports: list[dict] = []
+    try:
+        from core.backtest.report import TradeResult, setup_performance_report
+        from core.config_loader import get_section
+
+        bt_cfg = get_section("backtest")
+        paper_mode = bool(bt_cfg.get("paper_mode", True))
+        setup_reports = [
+            r.to_dict()
+            for r in setup_performance_report(
+                TradeResult(
+                    setup_id=t.get("setup_id") or "legacy.confluence",
+                    r_multiple=float(t["r_multiple"]),
+                    win=t["outcome"] == "win",
+                    pnl=float(t.get("pnl") or 0),
+                )
+                for t in trades
+            )
+        ]
+    except Exception as exc:
+        log.debug("setup performance report skipped: %s", exc)
+        paper_mode = True
+
     return {
         "symbol": symbol.upper(),
         "profile": profile.name,
         "interval": interval,
         "trading_style": trading_style,
+        "paper_mode": paper_mode,
         "trades": total,
         "wins": wins,
         "losses": losses,
@@ -293,5 +331,6 @@ def run_backtest(
             "slippage_pips": slippage_pips,
             "commission_per_lot": commission_per_lot,
         },
+        "setup_reports": setup_reports,
         "trade_log": trades[:50],
     }
