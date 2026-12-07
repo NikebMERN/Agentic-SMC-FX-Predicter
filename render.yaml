@@ -17,10 +17,22 @@ services:
         value: api
       - key: BACKGROUND_SERVICES_ENABLED
         value: "false"
+      - key: LIVE_TRADING
+        value: "false"
+      - key: PAPER_TRADING
+        value: "true"
+      - key: AUTO_OPEN_TRADES
+        value: "false"
+      - key: TRADE_PROFILE
+        value: intraday
+      - key: DATA_INTERVAL
+        value: 5min
       - key: LOG_FORMAT
         value: json
       - key: LOG_TO_FILE
         value: "false"
+      - key: MODEL_ARTIFACT_DIR
+        value: /app/model
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY
@@ -30,6 +42,28 @@ services:
       - key: ADMIN_PASSWORD
         sync: false
       - key: CORS_ORIGINS
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: ARTIFACT_S3_BUCKET
+        sync: false
+      - key: ARTIFACT_S3_ENDPOINT_URL
+        sync: false
+      - key: ARTIFACT_S3_REGION
+        sync: false
+      - key: ARTIFACT_S3_PREFIX
+        value: smartflow
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
         sync: false
       - key: REDIS_URL
         fromService:
@@ -63,10 +97,22 @@ services:
         value: "true"
       - key: TELEGRAM_BOT_ENABLED
         value: "false"
+      - key: LIVE_TRADING
+        value: "false"
+      - key: PAPER_TRADING
+        value: "true"
+      - key: AUTO_OPEN_TRADES
+        value: "false"
+      - key: TRADE_PROFILE
+        value: intraday
+      - key: DATA_INTERVAL
+        value: 5min
       - key: LOG_FORMAT
         value: json
       - key: LOG_TO_FILE
         value: "false"
+      - key: MODEL_ARTIFACT_DIR
+        value: /app/model
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY
@@ -76,6 +122,18 @@ services:
       - key: OANDA_API_KEY
         sync: false
       - key: ALPHA_VANTAGE_API_KEY
+        sync: false
+      - key: ARTIFACT_S3_BUCKET
+        sync: false
+      - key: ARTIFACT_S3_ENDPOINT_URL
+        sync: false
+      - key: ARTIFACT_S3_REGION
+        sync: false
+      - key: ARTIFACT_S3_PREFIX
+        value: smartflow
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
         sync: false
       - key: SENTRY_DSN
         sync: false
@@ -133,10 +191,22 @@ services:
         value: scheduler
       - key: BACKGROUND_SERVICES_ENABLED
         value: "true"
+      - key: LIVE_TRADING
+        value: "false"
+      - key: PAPER_TRADING
+        value: "true"
+      - key: AUTO_OPEN_TRADES
+        value: "false"
+      - key: TRADE_PROFILE
+        value: intraday
+      - key: DATA_INTERVAL
+        value: 5min
       - key: LOG_FORMAT
         value: json
       - key: LOG_TO_FILE
         value: "false"
+      - key: MODEL_ARTIFACT_DIR
+        value: /app/model
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY
@@ -144,6 +214,18 @@ services:
       - key: OANDA_API_KEY
         sync: false
       - key: ALPHA_VANTAGE_API_KEY
+        sync: false
+      - key: ARTIFACT_S3_BUCKET
+        sync: false
+      - key: ARTIFACT_S3_ENDPOINT_URL
+        sync: false
+      - key: ARTIFACT_S3_REGION
+        sync: false
+      - key: ARTIFACT_S3_PREFIX
+        value: smartflow
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
         sync: false
       - key: SENTRY_DSN
         sync: false

@@ -545,16 +545,44 @@ def production_config_issues(role: str | None = None) -> list[str]:
     return issues
 
 
+def production_advisories(role: str | None = None) -> list[str]:
+    """Non-fatal production advisories (logged, do not block boot)."""
+    from utils.config import APP_ENV
+
+    if APP_ENV != "production":
+        return []
+    role = (role or os.getenv("SERVICE_ROLE") or "all").lower()
+    notes: list[str] = []
+    if role in {"all", "api", "ai-worker", "worker", "scheduler"}:
+        if not os.getenv("ARTIFACT_S3_BUCKET", "").strip():
+            notes.append(
+                "ARTIFACT_S3_BUCKET is unset — champion models saved by the "
+                "scheduler stay local to that instance and will not sync to "
+                "API replicas on Render. Configure S3/R2/Spaces for multi-instance ML."
+            )
+        live = str(os.getenv("LIVE_TRADING", "false")).strip().lower()
+        auto = str(os.getenv("AUTO_OPEN_TRADES", "false")).strip().lower()
+        if live in {"1", "true", "yes", "on"}:
+            notes.append("LIVE_TRADING=true — broker submits are enabled.")
+        if auto in {"1", "true", "yes", "on"}:
+            notes.append("AUTO_OPEN_TRADES=true — automated trade opens are enabled.")
+    return notes
+
+
 def log_production_warnings() -> None:
     """Log a single banner of production misconfiguration."""
     issues = production_config_issues()
-    if not issues:
-        return
-
-    log.warning(
-        "Production configuration warnings:\n%s",
-        "\n".join(f"  • {item}" for item in issues),
-    )
+    advisories = production_advisories()
+    if issues:
+        log.warning(
+            "Production configuration warnings:\n%s",
+            "\n".join(f"  • {item}" for item in issues),
+        )
+    if advisories:
+        log.warning(
+            "Production advisories:\n%s",
+            "\n".join(f"  • {item}" for item in advisories),
+        )
 
 
 def assert_production_ready(role: str | None = None) -> None:

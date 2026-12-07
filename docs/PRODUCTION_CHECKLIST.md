@@ -23,7 +23,8 @@
 
 - [x] Database pooling, pre-ping, recycle and migrations are configured.
 - [x] Notification deliveries are durable, idempotent and retryable.
-- [ ] Add object storage for models, datasets, screenshots and exports.
+- [x] Model registry syncs champion/challenger artifacts via S3-compatible storage (`ARTIFACT_S3_BUCKET`).
+- [ ] Extend object storage to datasets, screenshots and exports.
 - [ ] Add distributed queue leases before running multiple AI workers.
 - [ ] Validate MySQL migration/restore against a production-like clone.
 - [ ] Prove capacity with load tests and provider quota simulations.

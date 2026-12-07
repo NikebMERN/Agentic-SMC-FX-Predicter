@@ -120,14 +120,15 @@ def save_bundle(
         _atomic_dump(calibrator, paths["calibrator_path"])
         with open(paths["meta_path"], "w", encoding="utf-8") as fh:
             json.dump(meta, fh, indent=2, default=str)
-        # Also mirror feature/metrics sidecars next to meta for tooling
-        return {
+        result = {
             "model_path": paths["model_path"],
             "calibrator_path": paths["calibrator_path"],
             "meta_path": paths["meta_path"],
             "feature_names_path": paths["meta_path"],
             "metrics_path": paths["meta_path"],
         }
+        _sync_upload(result)
+        return result
 
     # Legacy layout
     base = artifact_dir(version_id)
@@ -144,13 +145,15 @@ def save_bundle(
         json.dump(metrics, fh)
     with open(meta_path, "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=2, default=str)
-    return {
+    result = {
         "model_path": model_path,
         "calibrator_path": cal_path,
         "feature_names_path": names_path,
         "metrics_path": metrics_path,
         "meta_path": meta_path,
     }
+    _sync_upload(result)
+    return result
 
 
 def load_bundle(
@@ -160,26 +163,28 @@ def load_bundle(
     interval: str | None = None,
     model_path: str | None = None,
 ) -> dict | None:
-    """Load a bundle from canonical path, explicit path, or legacy artifacts."""
+    """Load a bundle from canonical path, explicit path, object store, or legacy."""
     candidates: list[tuple[str | None, str | None, str | None]] = []
     if symbol and interval:
         paths = canonical_paths(symbol, interval, version_id)
         candidates.append((paths["model_path"], paths["calibrator_path"], paths["meta_path"]))
-    if model_path and os.path.exists(model_path):
+    if model_path:
         cal = model_path.replace(".joblib", ".cal.joblib") if model_path.endswith(".joblib") else None
         meta = model_path.replace(".joblib", ".meta.json") if model_path.endswith(".joblib") else None
-        candidates.append((model_path, cal if cal and os.path.exists(cal) else None, meta if meta and os.path.exists(meta) else None))
+        candidates.append((model_path, cal, meta))
     # Legacy
     legacy_base = os.path.join(LEGACY_ARTIFACT_DIR, str(version_id))
-    legacy_model = os.path.join(legacy_base, "model.joblib")
     candidates.append((
-        legacy_model if os.path.exists(legacy_model) else None,
+        os.path.join(legacy_base, "model.joblib"),
         os.path.join(legacy_base, "calibrator.joblib"),
         os.path.join(legacy_base, "meta.json"),
     ))
 
     for m_path, c_path, meta_path in candidates:
-        if not m_path or not os.path.exists(m_path):
+        if not m_path:
+            continue
+        _ensure_local_bundle(m_path, c_path, meta_path)
+        if not os.path.exists(m_path):
             continue
         feature_names: list = []
         metrics: dict = {}
@@ -215,6 +220,41 @@ def load_bundle(
 
 def load_champion_bundle(symbol: str, interval: str, version_id: int | str, model_path: str | None = None) -> dict | None:
     return load_bundle(version_id, symbol=symbol, interval=interval, model_path=model_path)
+
+
+def _sync_upload(paths: dict[str, str]) -> None:
+    try:
+        from ml.artifact_store import artifact_store_enabled, upload_files
+        if not artifact_store_enabled():
+            return
+        files = [
+            paths.get("model_path"),
+            paths.get("calibrator_path"),
+            paths.get("meta_path"),
+            paths.get("feature_names_path"),
+            paths.get("metrics_path"),
+        ]
+        # Deduplicate while preserving order
+        seen = set()
+        unique = []
+        for path in files:
+            if path and path not in seen:
+                seen.add(path)
+                unique.append(path)
+        upload_files(unique)
+    except Exception:
+        # Never fail local save because remote sync failed — scheduler retries next run
+        from utils.logger import get_logger
+        get_logger("ml.model_registry").exception("Artifact upload failed")
+
+
+def _ensure_local_bundle(model_path: str | None, cal_path: str | None, meta_path: str | None) -> None:
+    try:
+        from ml.artifact_store import ensure_local
+        ensure_local([p for p in (model_path, cal_path, meta_path) if p])
+    except Exception:
+        from utils.logger import get_logger
+        get_logger("ml.model_registry").debug("Artifact ensure_local skipped", exc_info=True)
 
 
 def _atomic_dump(obj, path: str) -> None:

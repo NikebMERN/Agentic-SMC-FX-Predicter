@@ -42,3 +42,7 @@ static/admin/
 # OS generated files
 .DS_Store          # macOS
 Thumbs.db          # Windows
+# Runtime ML artifacts (canonical registry + test leftovers)
+model/*_*/
+model/versions/
+model/artifacts/

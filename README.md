@@ -2,8 +2,8 @@
 
 A Python platform that predicts forex market direction by aggregating
 **only valid** Smart Money Concepts (SMC) and Inner Circle Trader (ICT)
-signals, blended with a machine-learning model that is **retrained on the
-pair's freshest data at every prediction request**.
+signals, blended with a **champion meta-model** (nightly/weekly trained,
+never fit on the request path).
 
 ## One command to run everything
 
@@ -84,11 +84,11 @@ the Telegram bot, or the CLI, every request runs the same pipeline
      premium/discount of the current dealing range (longs only valid in
      discount, shorts only in premium), OTE (61.8–79% retracement) and
      breaker blocks (failed OBs that flipped after a sweep).
-3. **Train the pair's model on that same data**
-   ([engine/model_trainer.py](engine/model_trainer.py)): every candle is
-   a sample (SMC/ICT state features → forward-move label), validated on
-   a time-ordered holdout, refit on the full history, saved to
-   `model/{SYMBOL}_{interval}.joblib`.
+3. **Load the champion meta-model** (scheduled train via
+   `services/nightly_retrain.py` + `ml/model_registry.py`): calibrated
+   P(win) for the rule setup; artifacts live under
+   `model/{SYMBOL}_{interval}/{version}.joblib` and sync through
+   `ARTIFACT_S3_BUCKET` on Render.
 4. **Aggregate both strategies** ([engine/confluence.py](engine/confluence.py)):
    each valid signal votes bullish/bearish with a weight, hard vetoes
    enforce validity at the trade level (minimum 2 confluences, no longs

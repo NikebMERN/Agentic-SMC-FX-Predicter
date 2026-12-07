@@ -28,13 +28,18 @@ Enter every `sync: false` value in the Render dashboard. Use the same `DATABASE_
 - `ADMIN_EMAIL`
 - `ADMIN_PASSWORD`
 - `CORS_ORIGINS`
+- `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` (API)
 - `TELEGRAM_BOT_TOKEN`
 - `OANDA_API_KEY`
 - `ALPHA_VANTAGE_API_KEY`
+- `ARTIFACT_S3_BUCKET` + `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
+  (and optional `ARTIFACT_S3_ENDPOINT_URL` / `ARTIFACT_S3_REGION` for R2/Spaces)
 - `SENTRY_DSN`
 - `SYSTEM_RESTART_WEBHOOK` when remote restart control is enabled
 
-Do not add `VITE_*` secrets. Any frontend variable is public after compilation.
+Blueprint already sets paper defaults (`LIVE_TRADING=false`,
+`AUTO_OPEN_TRADES=false`, `TRADE_PROFILE=intraday`). Do not add `VITE_*`
+secrets — any frontend variable is public after compilation.
 
 ## Release workflow
 

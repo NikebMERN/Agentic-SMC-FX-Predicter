@@ -25,7 +25,7 @@
 
 ## Follow-up phases
 
-- Move candle/model artifacts from ephemeral disks to object storage.
+- Model champion/challenger joblibs sync via `ARTIFACT_S3_BUCKET` (done); still move candle caches / screenshots / exports to object storage.
 - Replace in-process provider health state with Redis-backed metrics.
 - Add distributed job leases before horizontally scaling workers.
 - Calibrate pattern weights through walk-forward validation; do not promote

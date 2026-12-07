@@ -31,6 +31,13 @@ COPY . .
 COPY --from=admin-build /build/static/admin /app/static/admin
 COPY --from=smc-build /build/static/app /app/static/app
 
+# Ephemeral local cache dirs — durable champion models sync via ARTIFACT_S3_BUCKET
+RUN mkdir -p /app/model /app/data /app/logs \
+    && chmod -R 777 /app/model /app/data /app/logs
+
+ENV MODEL_ARTIFACT_DIR=/app/model \
+    PYTHONUNBUFFERED=1
+
 EXPOSE 5000
 
 CMD ["gunicorn", "--config", "deploy/gunicorn.conf.py", "app:app"]

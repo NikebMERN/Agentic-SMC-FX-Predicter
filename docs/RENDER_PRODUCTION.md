@@ -31,13 +31,14 @@ to only one service, prevents horizontal scaling, and cannot share files with
 the API, worker, or scheduler. Do not use a Render disk as shared candle,
 dataset, screenshot, backup, or model storage.
 
-The repository currently uses local paths for some candles and ML artifacts.
-That is acceptable only as a disposable cache. Before enabling automated
-training/promotion across multiple instances, configure S3-compatible object
-storage and store artifact metadata/checksums in the database. The active model
-must be downloaded atomically by each API/worker process. Without this external
-artifact layer, training can run, but a model written by the scheduler is not
-guaranteed to become visible to API instances.
+Candles and local `model/` paths are an ephemeral cache only. Champion /
+challenger bundles are written under `MODEL_ARTIFACT_DIR` and, when
+`ARTIFACT_S3_BUCKET` is configured, uploaded via `ml.artifact_store` so every
+API/worker instance can download the exact joblib + calibrator + meta JSON on
+first load. Without the bucket, nightly retrain still runs on the scheduler, but
+API replicas will fall back to rule-only confidence caps until a local file
+exists. Set the same bucket/credentials on `smartflow-api`, `smartflow-worker`,
+and `smartflow-scheduler`.
 
 ## Required environment configuration
 
@@ -45,11 +46,16 @@ Set every `sync: false` value in the Render dashboard. Never put secret values
 in `render.yaml` or `.env.example`.
 
 - All services: `DATABASE_URL`, `SECRET_KEY`, `SENTRY_DSN` (optional).
-- API: `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `CORS_ORIGINS`,
+- API: `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `CORS_ORIGINS`, `SMTP_*`,
   `SYSTEM_RESTART_WEBHOOK` (optional).
+- API / worker / scheduler: `ARTIFACT_S3_BUCKET`, `AWS_ACCESS_KEY_ID`,
+  `AWS_SECRET_ACCESS_KEY`, optional `ARTIFACT_S3_ENDPOINT_URL` /
+  `ARTIFACT_S3_REGION` for R2/Spaces/MinIO.
 - Worker: `TELEGRAM_BOT_TOKEN`, `OANDA_API_KEY`,
   `ALPHA_VANTAGE_API_KEY`.
 - Scheduler: `OANDA_API_KEY`, `ALPHA_VANTAGE_API_KEY`.
+- Safety defaults in blueprint: `LIVE_TRADING=false`, `AUTO_OPEN_TRADES=false`,
+  `TRADE_PROFILE=intraday`, `DATA_INTERVAL=5min`.
 
 Use a managed production database with TLS, automated backups, point-in-time
 recovery, connection metrics, and enough connections for:

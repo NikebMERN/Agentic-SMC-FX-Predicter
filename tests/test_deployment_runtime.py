@@ -49,5 +49,31 @@ def test_render_secrets_are_not_committed():
                 "OANDA_API_KEY",
                 "ALPHA_VANTAGE_API_KEY",
                 "SENTRY_DSN",
+                "SMTP_PASSWORD",
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "ARTIFACT_S3_BUCKET",
             }:
                 assert variable.get("sync") is False
+
+
+def test_render_paper_defaults_and_artifact_env():
+    services = _services()
+    api_env = {item["key"]: item for item in services["smartflow-api"]["envVars"]}
+    assert api_env["LIVE_TRADING"]["value"] == "false"
+    assert api_env["AUTO_OPEN_TRADES"]["value"] == "false"
+    assert api_env["TRADE_PROFILE"]["value"] == "intraday"
+    assert api_env["DATA_INTERVAL"]["value"] == "5min"
+    assert api_env["MODEL_ARTIFACT_DIR"]["value"] == "/app/model"
+    assert api_env["ARTIFACT_S3_BUCKET"]["sync"] is False
+    assert "SMTP_HOST" in api_env and api_env["SMTP_HOST"]["sync"] is False
+    for name in ("smartflow-api", "smartflow-worker", "smartflow-scheduler"):
+        env = {item["key"]: item for item in services[name]["envVars"]}
+        assert env["ARTIFACT_S3_PREFIX"]["value"] == "smartflow"
+        assert env["AWS_ACCESS_KEY_ID"]["sync"] is False
+
+
+def test_dockerfile_sets_model_artifact_dir():
+    text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "MODEL_ARTIFACT_DIR=/app/model" in text
+    assert "mkdir -p /app/model" in text
