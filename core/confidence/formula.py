@@ -81,7 +81,20 @@ def compute_confidence(
             else f"Only {sample_size} comparable cases; confidence reduced"
         )
 
-    score = max(0.0, min(100.0, score))
+    # Absolute ceiling — never present certainty; news boost already capped upstream
+    score_cap = float(cfg.get("score_cap", 97.0))
+    news_boost_cap = float(cfg.get("news_boost_cap", 0.08))
+    # If news component was pushed above neutral, clamp excess contribution
+    news_excess = max(0.0, components["news_alignment"] - 0.5)
+    if news_excess > news_boost_cap:
+        # Recompute with capped news component
+        components["news_alignment"] = 0.5 + news_boost_cap
+        raw = sum(components[k] * float(w.get(k, 0)) for k in components) / total_w
+        score = raw * 100.0
+        if sample_size < min_samples:
+            score = max(0.0, score - penalty * 100.0)
+
+    score = max(0.0, min(score_cap, score))
     return ConfidenceBreakdown(
         score=score,
         tier=tier_for_score(score, cfg),

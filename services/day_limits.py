@@ -87,6 +87,26 @@ def check_day_limits(
             result["reason"] = f"Max {profile.max_open_per_pair} open trade(s) for {symbol}"
             return result
 
+        # Global concurrent open trades (all pairs)
+        open_all_q = db.query(Trade).filter(Trade.status == "OPEN")
+        if user_id is not None:
+            open_all_q = open_all_q.filter(Trade.user_id == user_id)
+        if account_id is not None:
+            open_all_q = open_all_q.filter(Trade.account_id == account_id)
+        open_all = open_all_q.count()
+        result["open_total"] = open_all
+        max_concurrent = int(getattr(profile, "max_concurrent_trades", 2) or 2)
+        # Prefer declarative config.yaml when present
+        try:
+            from core.config_loader import section
+            max_concurrent = int(section("risk").get("max_concurrent_trades", max_concurrent))
+        except Exception:
+            pass
+        if open_all >= max_concurrent:
+            result["allowed"] = False
+            result["reason"] = f"Max {max_concurrent} concurrent open trade(s) reached"
+            return result
+
         # Consecutive losses today (most recent streak at end of day sequence)
         streak = 0
         for trade in reversed(todays):
@@ -100,10 +120,16 @@ def check_day_limits(
             else:
                 break
         result["consecutive_losses"] = streak
-        if streak >= profile.max_consecutive_losses:
+        stop_after = int(getattr(profile, "max_consecutive_losses", 2) or 2)
+        try:
+            from core.config_loader import section
+            stop_after = int(section("risk").get("stop_after_losses", stop_after))
+        except Exception:
+            pass
+        if streak >= stop_after:
             result["allowed"] = False
             result["reason"] = (
-                f"No re-entry after {profile.max_consecutive_losses} consecutive losses today"
+                f"No re-entry after {stop_after} consecutive losses today"
             )
             return result
 

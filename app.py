@@ -316,11 +316,11 @@ def set_default(user_id, account_id):
 @app.route("/accounts/update_balance/<int:account_id>", methods=["PUT"])
 @approved_user_required
 def update_account_balance(user_id, account_id):
-    data = request.get_json()
+    data = request.get_json() or {}
     new_balance = data.get("new_balance")
     if new_balance is None:
         return jsonify({"error": "New balance is required"}), 400
-    account = update_balance(account_id, new_balance)
+    account = update_balance(account_id, new_balance, user_id=user_id)
     if not account:
         return jsonify({"error": "Account not found"}), 404
     return jsonify({"message": f"Account {account_id} balance updated"})
@@ -328,7 +328,7 @@ def update_account_balance(user_id, account_id):
 @app.route("/accounts/delete/<int:account_id>", methods=["DELETE"])
 @approved_user_required
 def delete_account_route(user_id, account_id):
-    success = delete_account(account_id)
+    success = delete_account(account_id, user_id=user_id)
     if not success:
         return jsonify({"error": "Account not found or could not be deleted"}), 404
     return jsonify({"message": f"Account {account_id} deleted"})
@@ -405,6 +405,8 @@ def list_signals(user_id):
 
 # ---------------- PREDICTION ROUTES ----------------
 @app.route("/healthz", methods=["GET"])
+@app.route("/v1/healthz", methods=["GET"])
+@app.route("/health", methods=["GET"])
 def healthz():
     from services.runtime_monitor import record_heartbeat
     record_heartbeat("api")
@@ -416,6 +418,8 @@ def healthz():
 
 
 @app.route("/readyz", methods=["GET"])
+@app.route("/v1/readyz", methods=["GET"])
+@app.route("/ready", methods=["GET"])
 def readyz():
     from services.runtime_monitor import record_heartbeat, redis_health
     record_heartbeat("api")
@@ -467,6 +471,60 @@ def readyz():
         "notification_queue_pending": queue_pending,
     }
     return jsonify(payload), 200 if ready else 503
+
+
+@app.route("/openapi.json", methods=["GET"])
+@app.route("/v1/openapi.json", methods=["GET"])
+def openapi_spec():
+    """Minimal OpenAPI 3 document for the signal contract."""
+    return jsonify({
+        "openapi": "3.0.3",
+        "info": {
+            "title": "SmartFlow AI Signal API",
+            "version": "1.0.0",
+            "description": (
+                "SMC/ICT intraday signal API. Signals are probabilistic "
+                "and not financial advice."
+            ),
+        },
+        "paths": {
+            "/v1/healthz": {"get": {"summary": "Liveness", "responses": {"200": {"description": "alive"}}}},
+            "/v1/readyz": {"get": {"summary": "Readiness", "responses": {"200": {"description": "ready"}, "503": {"description": "not ready"}}}},
+            "/v1/analyze": {
+                "post": {
+                    "summary": "Run SMC/ICT analysis",
+                    "security": [{"bearerAuth": []}],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "symbol": {"type": "string"},
+                                        "strategy": {"type": "string", "enum": ["both", "smc", "ict"]},
+                                        "trading_style": {"type": "string"},
+                                        "fetch": {"type": "boolean"},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Prediction with setup, confidenceBreakdown, plan, news",
+                        },
+                        "401": {"description": "Unauthorized"},
+                    },
+                }
+            },
+        },
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}
+            }
+        },
+    })
 
 
 @app.route("/telegram/link-code", methods=["POST"])
@@ -824,7 +882,17 @@ def analyze(user_id):
     except Exception as exc:
         increment_quota(user_id)
         log.exception("analyze failed for %s", symbol)
-        return jsonify({"error": str(exc)}), 500
+        return jsonify({
+            "error": "Internal server error",
+            "request_id": getattr(g, "request_id", None),
+        }), 500
+
+
+@app.route("/v1/analyze", methods=["POST"])
+@prediction_access_required
+def analyze_v1(user_id):
+    """Versioned alias of /analyze."""
+    return analyze(user_id)
 
 
 @app.route("/predict/<int:account_id>", methods=["POST"])
@@ -986,10 +1054,15 @@ def predict_stream(user_id, account_id):
             )
             yield f"data: [PREDICT] Prediction process completed.\n\n"
 
-        except Exception as e:
+        except Exception:
             increment_quota(user_id)
             log.exception("predict stream failed for %s", symbol)
-            yield f"data: [ERROR] Exception occurred: {e}\n\n"
+            rid = getattr(g, "request_id", None)
+            yield (
+                "data: [ERROR] Internal server error"
+                + (f" (request_id={rid})" if rid else "")
+                + "\n\n"
+            )
 
     return Response(stream_with_context(event_stream()), mimetype="text/event-stream")
 

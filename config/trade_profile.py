@@ -83,14 +83,17 @@ class TradeProfile:
 
     max_trades_per_day: int = 3
     max_open_per_pair: int = 1
+    max_concurrent_trades: int = 2
     max_consecutive_losses: int = 2
 
     risk_pct: float = 0.75
+    max_risk_pct: float = 1.0
     max_risk_multiple_of_requested: float = 2.0  # min lot overshoot → NO_TRADE
     daily_loss_limit_pct: float = 3.0
     max_drawdown_pct: float = 10.0
     min_lot: float = 0.01
     lot_step: float = 0.01
+    max_lot: float = 100.0
     default_leverage: int = 100
 
     expectancy_margin: float = 0.05  # require P*RR - (1-P) > margin

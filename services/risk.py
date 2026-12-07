@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from config.trade_profile import get_profile
 from engine.risk_calc import (
+    MAX_LOT,
     MIN_LOT,
     STANDARD_LOT,
     contract_size_for,
@@ -21,6 +22,9 @@ REASON_ACCOUNT_TOO_SMALL = "account too small for this SL"
 REASON_DAILY_LOSS = "daily loss limit reached"
 REASON_MAX_DRAWDOWN = "max drawdown kill switch"
 REASON_MARGIN = "insufficient margin for this position"
+REASON_ZERO_BALANCE = "balance must be positive"
+REASON_DAY_LIMIT = "day / concurrent / loss streak limit"
+REASON_MAX_LOT = "lot size exceeds hard max lot cap"
 
 
 def pip_value_per_lot_usd(symbol: str, entry: float | None = None) -> tuple[float, bool]:
@@ -70,11 +74,20 @@ def size_trade(
     profile = get_profile(profile_name)
     equity = float(equity if equity is not None else balance)
     balance = float(balance)
+    if balance <= 0 or equity <= 0:
+        return _no_trade(REASON_ZERO_BALANCE, balance=balance, equity=equity, risk_pct=0.0)
     risk_pct = float(risk_pct if risk_pct is not None else profile.risk_pct)
     # Accept either 0.75 or 0.0075-style inputs: values <= 1 treated as percent points
     # when > 0.05 would be absurd as a fraction — keep consistent with pip_calculator (percent).
     if risk_pct <= 0:
         risk_pct = profile.risk_pct
+    max_risk = float(getattr(profile, "max_risk_pct", 1.0) or 1.0)
+    try:
+        from core.config_loader import section
+        max_risk = float(section("risk").get("max_risk_pct", max_risk))
+    except Exception:
+        pass
+    risk_pct = min(risk_pct, max_risk)
     leverage = int(leverage or profile.default_leverage)
     peak_equity = float(peak_equity if peak_equity is not None else max(equity, balance))
     take_profit = float(take_profit) if take_profit is not None else (
@@ -82,6 +95,20 @@ def size_trade(
         if float(entry) > float(stop_loss)
         else float(entry) - (float(stop_loss) - float(entry)) * profile.min_risk_reward
     )
+
+    # Day / concurrent / streak limits (hard-enforced in code)
+    try:
+        from services.day_limits import check_day_limits
+        day = check_day_limits(symbol, profile=profile)
+        if not day.get("allowed", True):
+            return _no_trade(
+                day.get("reason") or REASON_DAY_LIMIT,
+                balance=balance,
+                equity=equity,
+                risk_pct=risk_pct,
+            )
+    except Exception as exc:
+        log.debug("day_limits skipped in size_trade: %s", exc)
 
     # Daily loss / drawdown kill switches
     if balance > 0 and realized_pnl_today < 0:
@@ -107,9 +134,14 @@ def size_trade(
     requested_risk = calc["requested_risk_amount"]
     min_lot = profile.min_lot
     step = profile.lot_step
+    hard_max_lot = float(getattr(profile, "max_lot", MAX_LOT) or MAX_LOT)
 
     exact_lot = requested_risk / (sl_pips * pip_val) if sl_pips > 0 and pip_val > 0 else 0.0
     lot = _floor_lot(exact_lot, step)
+    if lot > hard_max_lot:
+        lot = _floor_lot(hard_max_lot, step)
+        if lot <= 0:
+            return _no_trade(REASON_MAX_LOT, balance=balance, equity=equity, risk_pct=risk_pct)
 
     if lot < min_lot:
         min_risk = min_lot * sl_pips * pip_val

@@ -23,7 +23,8 @@ MIN_WARMUP = 100
 
 
 def _pip(symbol: str) -> float:
-    return 0.01 if symbol.upper().endswith("JPY") else 0.0001
+    from engine.risk_calc import pip_size_for
+    return pip_size_for(symbol)
 
 
 def run_backtest(
@@ -310,6 +311,18 @@ def run_backtest(
         "setup_report": __import__(
             "core.backtest_report", fromlist=["summarize_by_setup"]
         ).summarize_by_setup(trades),
+        "config_snapshot": {
+            "profile": profile.name,
+            "spread_pips": spread_pips,
+            "slippage_pips": slippage_pips,
+            "commission_per_lot": commission_per_lot,
+            "min_risk_reward": profile.min_risk_reward,
+            "risk_pct": profile.risk_pct,
+            "bars": len(df),
+            "data_hash": __import__("hashlib").sha256(
+                str(df.index[-1]).encode() + str(len(df)).encode() + symbol.upper().encode()
+            ).hexdigest()[:16],
+        },
         "disclaimer": (
             "Signals and backtests are probabilistic simulations — not financial advice."
         ),
