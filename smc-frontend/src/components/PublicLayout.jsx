@@ -25,6 +25,8 @@ export default function PublicLayout() {
                 <Link to="/feedback" className="hover:text-sky-300">My feedback</Link>
                 <Link to="/history" className="hover:text-sky-300">History</Link>
                 <Link to="/predict" className="hover:text-sky-300">Predict</Link>
+                <Link to="/performance" className="hover:text-sky-300">Performance</Link>
+                <Link to="/settings" className="hover:text-sky-300">Settings</Link>
                 <Link to="/telegram" className="hover:text-sky-300">Telegram</Link>
                 {profile && (
                   <span className="hidden text-slate-400 sm:inline">

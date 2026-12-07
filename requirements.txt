@@ -22,6 +22,7 @@ redis==5.2.1
 psutil==6.1.1
 sentry-sdk[flask,sqlalchemy]==2.20.0
 pydantic==2.10.6
+PyYAML==6.0.2
 flask-sock==0.7.0
 lightgbm==4.6.0
 xgboost==2.1.3

@@ -216,6 +216,35 @@ def _predict_locked(
         spread_ok=spread_ok, data_valid=data_valid, thresholds=thresholds,
     )
 
+    # Named SMC/ICT setup library (core/) — soft preference + API enrichment
+    signal_bundle = None
+    named_setups = []
+    try:
+        from core.pipeline import (
+            build_signal_bundle,
+            detect_setups,
+            prefer_named_setup_direction,
+        )
+        progress("setups", "Scanning named SMC/ICT setups...")
+        named_setups = detect_setups(
+            analysis, mtf_context, strategy_mode=strategy_mode,
+        )
+        decision = prefer_named_setup_direction(analysis, decision, named_setups)
+        signal_bundle = build_signal_bundle(
+            analysis, decision,
+            mtf_ctx=mtf_context,
+            strategy_mode=strategy_mode,
+            setups=named_setups,
+        )
+        decision = dict(decision)
+        decision["signal_v2"] = signal_bundle.to_dict()
+        # Align displayed confidence with calibrated breakdown when stronger narrative
+        if signal_bundle.confidence and signal_bundle.setup and signal_bundle.setup.found:
+            decision["confidence_breakdown"] = signal_bundle.confidence.to_dict()
+            decision["named_setup"] = signal_bundle.setup.to_dict()
+    except Exception as exc:
+        log.debug("core setup enrichment skipped: %s", exc)
+
     from ml.feature_schema import build_meta_features, RULE_ENGINE_VERSION
     from schemas.meta_feature_schema import FEATURE_SCHEMA_VERSION
     meta_features = build_meta_features(
@@ -255,6 +284,10 @@ def _predict_locked(
         ml_probability=ml_probability,
         has_active_model=has_active_model,
     )
+    # Preserve signal_v2 after ml_gate (returns new dict)
+    if signal_bundle is not None and "signal_v2" not in decision:
+        decision = dict(decision)
+        decision["signal_v2"] = signal_bundle.to_dict()
     structured_signals = export_signals(analysis, interval=interval)
     prediction = build_prediction_response(
         symbol, style, decision, analysis,
@@ -348,6 +381,10 @@ def _predict_locked(
             "feature_schema_version": FEATURE_SCHEMA_VERSION,
         },
         "threshold_version_id": threshold_version_id,
+        "signal_v2": (signal_bundle.to_dict() if signal_bundle else None),
+        "named_setups_found": [
+            s.to_dict() for s in named_setups if getattr(s, "found", False)
+        ][:10],
         "analysis_summary": {
             "structure_events": len(analysis["structure"]["events"]),
             "trend": analysis["structure"]["trend"],
@@ -360,8 +397,18 @@ def _predict_locked(
             "dealing_range": analysis["dealing_range"],
             "premium_discount": analysis["premium_discount"],
             "htf_bias": analysis.get("htf_bias"),
+            "best_setup": (
+                signal_bundle.setup.to_dict()
+                if signal_bundle and signal_bundle.setup
+                else None
+            ),
         },
     }
+    try:
+        from core.history.outcome_log import log_signal_features
+        log_signal_features(result)
+    except Exception:
+        pass
     try:
         from services.execution_guard import log_decision
         log_decision(symbol, decision, source="pipeline")

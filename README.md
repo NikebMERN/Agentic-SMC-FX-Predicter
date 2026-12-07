@@ -203,9 +203,25 @@ mysql -h HOST -u USER -p DATABASE < backups/smartflow_YYYYMMDD_HHMMSS.sql
 
 All protected routes take `Authorization: Bearer <token>`.
 
+## Core signal engine (`core/`)
+
+Typed SMC/ICT **named setups** (9 SMC + 10 ICT, bullish/bearish), fuzzy
+`shape_similarity`, MTF alignment, 90-day comparable history (Wilson score),
+pluggable news, calibrated confidence breakdown, and tiered TP/SL sizing live
+under [`core/`](core/). Declarative defaults: [`config/config.yaml`](config/config.yaml).
+
+Primitives remain in [`engine/`](engine/) (authoritative rule detectors). The
+Flask API enriches `/analyze` responses with `setup`, `confidenceBreakdown`,
+`plan`, and `news`. Telegram is a thin client via
+[`services/core_api_client.py`](services/core_api_client.py) (`CORE_API_BASE_URL`).
+
+Signals are **probabilistic and not financial advice**.
+
 ## Project layout
 
 ```
+core/              Shared typed setups, fuzzy, history, confidence, news, risk
+config/config.yaml Declarative engine defaults (weights, risk, news)
 engine/            AI engine (data, smc, ict, confluence, features, model_trainer, pipeline, backtest)
 admin-frontend/    React admin UI (Vite) → built to static/admin/
 smc-frontend/      React user app (Vite) → built to static/app/
@@ -214,7 +230,7 @@ static/app/        Production user SPA (Flask /app)
 app.py             Flask REST API
 admin_panel.py     Admin API + SPA routes
 user_panel.py      User SPA routes (/app)
-bot.py             Telegram bot
+bot.py             Telegram bot (thin API client)
 run.py             single entry point for everything
 main.py            interactive terminal client
 batch_fetch.py     refresh all pairs' CSVs + models

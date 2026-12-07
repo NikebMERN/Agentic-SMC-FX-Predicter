@@ -323,9 +323,74 @@ export default function PredictPage() {
               Trading style: {horizon}
               {pred?.score != null && ` · Score ${pred.score}/100`}
               {pred?.higherTimeframeBias && ` · HTF ${pred.higherTimeframeBias}`}
+              {pred?.mtfAlignment != null && ` · MTF ${(pred.mtfAlignment * 100).toFixed(0)}%`}
             </p>
             {mtfCtx?.timeframes_used?.length > 0 && (
               <p className="text-xs text-slate-500">Timeframes: {mtfCtx.timeframes_used.join(" → ")}</p>
+            )}
+            {(pred?.setup || result?.signal_v2?.setup)?.found && (
+              <div className="mt-3 rounded border border-slate-700 bg-slate-950/50 p-3 text-sm">
+                <div className="text-xs uppercase tracking-wide text-slate-500">Named setup</div>
+                <p className="mt-1 text-slate-200">
+                  {(pred?.setup || result?.signal_v2?.setup)?.name}{" "}
+                  <span className="text-slate-400">
+                    ({(pred?.setup || result?.signal_v2?.setup)?.direction})
+                  </span>
+                </p>
+                <p className="text-xs text-slate-500">
+                  quality {Number((pred?.setup || result?.signal_v2?.setup)?.quality_score || 0).toFixed(2)}
+                  {" · "}
+                  shape {Number((pred?.setup || result?.signal_v2?.setup)?.shape_similarity || 0).toFixed(2)}
+                </p>
+              </div>
+            )}
+            {(pred?.confidenceBreakdown || result?.signal_v2?.confidence) && (
+              <div className="mt-3 rounded border border-slate-700 bg-slate-950/50 p-3 text-sm">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-xs uppercase tracking-wide text-slate-500">Confidence breakdown</span>
+                  <span className="font-semibold text-sky-300">
+                    {(pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.score}/100{" "}
+                    <span className="text-xs uppercase text-slate-400">
+                      {(pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.tier}
+                    </span>
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1 text-xs text-slate-400 sm:grid-cols-4">
+                  {Object.entries(
+                    (pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.breakdown || {}
+                  ).map(([k, v]) => (
+                    <div key={k}>{k}: {(Number(v) * 100).toFixed(0)}%</div>
+                  ))}
+                </div>
+                <p className="mt-2 text-xs text-slate-500">
+                  sample n={(pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.sample_size ?? 0}
+                  {(pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.history_note
+                    ? ` · ${(pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.history_note}`
+                    : ""}
+                </p>
+              </div>
+            )}
+            {(pred?.plan || result?.signal_v2?.plan) && (
+              <div className="mt-3 rounded border border-slate-700 bg-slate-950/50 p-3 text-xs text-slate-400">
+                Plan: lot {(pred?.plan || result?.signal_v2?.plan)?.lot_size}
+                {" · "}SL {(pred?.plan || result?.signal_v2?.plan)?.sl_pips} pips
+                {" · "}TP1 {(pred?.plan || result?.signal_v2?.plan)?.tp1_pips}
+                {" / "}TP2 {(pred?.plan || result?.signal_v2?.plan)?.tp2_pips}
+                {" · "}RR {(pred?.plan || result?.signal_v2?.plan)?.rr}
+                {" · "}risk {(pred?.plan || result?.signal_v2?.plan)?.risk_pct}%
+              </div>
+            )}
+            {(pred?.news || result?.signal_v2?.news)?.items?.length > 0 && (
+              <div className="mt-3 rounded border border-amber-900/40 bg-amber-950/20 p-3 text-sm">
+                <div className="text-xs uppercase tracking-wide text-amber-400">
+                  News ({(pred?.news || result?.signal_v2?.news)?.risk})
+                </div>
+                <ul className="mt-1 list-inside list-disc text-xs text-amber-200/80">
+                  {(pred?.news || result?.signal_v2?.news).items.slice(0, 5).map((n, i) => (
+                    <li key={i}>{n.title || n.event || JSON.stringify(n)}</li>
+                  ))}
+                </ul>
+              </div>
             )}
             {pred?.entryPlan && (
               <p className="mt-1 text-xs text-slate-400">

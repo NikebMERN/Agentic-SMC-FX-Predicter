@@ -13,6 +13,8 @@ const PredictPage = lazy(() => import("./pages/PredictPage.jsx"));
 const TelegramPage = lazy(() => import("./pages/TelegramPage.jsx"));
 const AlertsPage = lazy(() => import("./pages/AlertsPage.jsx"));
 const ConfirmPage = lazy(() => import("./pages/ConfirmPage.jsx"));
+const PerformancePage = lazy(() => import("./pages/PerformancePage.jsx"));
+const SettingsPage = lazy(() => import("./pages/SettingsPage.jsx"));
 
 export default function App() {
   return (
@@ -77,6 +79,22 @@ export default function App() {
               element={
                 <ProtectedRoute>
                   <TelegramPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/performance"
+              element={
+                <ProtectedRoute>
+                  <PerformancePage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/settings"
+              element={
+                <ProtectedRoute>
+                  <SettingsPage />
                 </ProtectedRoute>
               }
             />

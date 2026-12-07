@@ -1,0 +1,82 @@
+# SmartFlow declarative defaults (merged with DB/env threshold overrides).
+# Rule engine remains authoritative; ML may only adjust confidence.
+
+version: "1.0"
+
+setups:
+  enabled: true
+  feature_flag: CORE_SETUPS_ENABLED  # env override: 1/0
+  min_quality: 0.35
+  prefer_named_setups: true
+
+fuzzy:
+  enabled: true
+  ote_band: [0.55, 0.85]
+  displacement_atr_ideal: 1.5
+  min_shape_similarity: 0.4
+
+history:
+  lookback_days: 90
+  min_samples: 8
+  neutral_score: 0.45
+  low_sample_confidence_penalty: 0.08
+
+mtf:
+  ladder: ["1wk", "1d", "4h", "1h", "15min", "5min", "1min"]
+  counter_bias_penalty: 0.25
+  min_alignment_for_full_size: 0.55
+
+confidence:
+  weights:
+    shape_similarity: 0.15
+    setup_quality: 0.20
+    mtf_alignment: 0.15
+    history_score: 0.15
+    news_alignment: 0.10
+    session_quality: 0.10
+    volatility_fit: 0.08
+    spread_cost: 0.07
+  tiers:
+    low_below: 50
+    medium_below: 70
+  news_boost_cap: 0.08
+  calibration:
+    enabled: true
+    method: isotonic  # isotonic | logistic
+
+risk:
+  min_rr: 1.5
+  max_sl_pips: 40
+  min_sl_spread_mult: 3.0
+  atr_sl_buffer_mult: 0.25
+  risk_pct_by_tier:
+    low: 0.0
+    medium: 0.35
+    high: 0.75
+  max_risk_pct: 1.0
+  daily_loss_limit_pct: 3.0
+  max_concurrent_trades: 2
+  stop_after_losses: 3
+  daily_profit_target_pct: 2.0
+  stop_when_target_met: true
+  expected_hold_hours: [1.0, 4.0]
+  tp1_r: 1.0
+  tp2_r_cap: 2.5
+
+news:
+  provider: none  # none | finnhub | fmp
+  block_before_minutes: 30
+  block_after_minutes: 30
+  trade_horizon_hours: 4
+  sentiment_boost_cap: 0.05
+
+sessions:
+  timezone: America/New_York
+  silver_bullet_ny: ["10:00", "11:00"]
+  killzones:
+    London: ["02:00", "05:00"]
+    NewYork: ["07:00", "10:00"]
+
+backtest:
+  min_setup_occurrences: 20
+  drop_negative_expectancy: true
