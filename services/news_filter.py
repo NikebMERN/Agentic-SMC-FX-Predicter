@@ -116,4 +116,32 @@ def is_high_impact_near(
                 },
             }
 
+    # Fall through to pluggable core provider (Finnhub) when no injected events matched.
+    try:
+        from core.news.provider import evaluate_news
+
+        ctx = evaluate_news(symbol, horizon_hours=max(before, after) / 60.0 + 1.0)
+        if ctx.block:
+            title = (ctx.items[0].get("title") if ctx.items else None) or "high-impact event"
+            reason = f"High-impact news window: {title}"
+            log.info("News filter blocked %s via provider: %s", symbol, reason)
+            return {
+                "blocked": bool(force),
+                "reason": reason,
+                "event": ctx.items[0] if ctx.items else None,
+                "news_risk": ctx.risk,
+                "news_bias": ctx.bias,
+                "items": ctx.items,
+            }
+        return {
+            "blocked": False,
+            "reason": None,
+            "event": None,
+            "news_risk": ctx.risk,
+            "news_bias": ctx.bias,
+            "items": ctx.items,
+        }
+    except Exception as exc:
+        log.debug("core news provider unavailable: %s", exc)
+
     return {"blocked": False, "reason": None, "event": None}

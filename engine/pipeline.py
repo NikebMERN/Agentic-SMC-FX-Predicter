@@ -319,6 +319,123 @@ def _predict_locked(
         except Exception as exc:
             log.warning("pip calculator failed for %s: %s", symbol, exc)
 
+    # Enrich analysis for core named-setup / confidence pipeline (no look-ahead:
+    # uses only the already-computed analysis on df up to last closed bar).
+    signal_payload = None
+    try:
+        from core.signal_builder import build_signal_payload
+        from engine.smc import atr as _atr_fn
+
+        analysis = dict(analysis)
+        analysis["last_close"] = float(df["Close"].iloc[-1])
+        analysis["close"] = analysis["last_close"]
+        try:
+            analysis["atr"] = float(_atr_fn(df, 14).iloc[-1])
+        except Exception:
+            analysis["atr"] = abs(float(df["High"].iloc[-1]) - float(df["Low"].iloc[-1]))
+        # OTE from dealing range for ICT detectors
+        if "ote" not in analysis and analysis.get("dealing_range"):
+            from engine.ict import ote_zone
+            analysis["ote"] = ote_zone(analysis["dealing_range"])
+        if "mitigation_blocks" not in analysis:
+            analysis["mitigation_blocks"] = [
+                o for o in (analysis.get("valid_order_blocks") or [])
+                if o.get("status") == "mitigated"
+            ]
+        past_outcomes = []
+        try:
+            import json as _json
+
+            from core.history.similar import PastOutcome
+            from db.models import PredictionReview, SignalOutcome
+            from db.session import SessionLocal
+
+            db = SessionLocal()
+            try:
+                rows = (
+                    db.query(PredictionReview, SignalOutcome)
+                    .outerjoin(SignalOutcome, SignalOutcome.prediction_id == PredictionReview.id)
+                    .filter(PredictionReview.symbol == symbol.upper())
+                    .order_by(PredictionReview.id.desc())
+                    .limit(200)
+                    .all()
+                )
+                for review, sig_out in rows:
+                    outcome = None
+                    r_mult = None
+                    if sig_out is not None:
+                        outcome = sig_out.outcome
+                        r_mult = sig_out.r_multiple
+                    if outcome is None:
+                        continue
+                    win = str(outcome).lower() in {"win", "tp", "tp1", "tp2", "success", "1", "true"}
+                    if r_mult is None:
+                        r_mult = 1.0 if win else -1.0
+                    setup_id = "unknown"
+                    if review.scores_json:
+                        try:
+                            scores = _json.loads(review.scores_json) or {}
+                            setup_id = (
+                                (scores.get("core_calibration") or {}).get("setup_id")
+                                or scores.get("setup_id")
+                                or "unknown"
+                            )
+                        except Exception:
+                            pass
+                    raw_dir = str(review.direction or "").upper()
+                    direction = (
+                        "bullish"
+                        if raw_dir in {"BUY", "BUY_BIAS", "BULLISH"}
+                        else "bearish"
+                        if raw_dir in {"SELL", "SELL_BIAS", "BEARISH"}
+                        else ("bullish" if win else "bearish")
+                    )
+                    past_outcomes.append(
+                        PastOutcome(
+                            setup_id=str(setup_id),
+                            direction=direction,
+                            pair=symbol.upper(),
+                            session=analysis.get("killzone"),
+                            htf_bias=analysis.get("higher_timeframe_bias"),
+                            win=win,
+                            r_multiple=float(r_mult),
+                            when=getattr(review, "created_at", None),
+                        )
+                    )
+            finally:
+                db.close()
+        except Exception:
+            past_outcomes = []
+
+        signal_payload = build_signal_payload(
+            symbol=symbol,
+            analysis=analysis,
+            mtf_context=mtf_context,
+            past_outcomes=past_outcomes or None,
+        ).to_dict()
+        try:
+            from services.calibration_log import log_signal_for_calibration
+            log_signal_for_calibration(symbol, signal_payload, source="pipeline")
+        except Exception:
+            pass
+        # Merge TP1/TP2 into prediction entryPlan for clients
+        if signal_payload and prediction.get("entryPlan") is not None:
+            prediction = dict(prediction)
+            plan = dict(prediction.get("entryPlan") or {})
+            plan["tp1"] = signal_payload.get("tp1")
+            plan["tp2"] = signal_payload.get("tp2")
+            plan["sl"] = signal_payload.get("sl") or plan.get("invalidationPrice")
+            prediction["entryPlan"] = plan
+            prediction["setupId"] = signal_payload.get("setup_id")
+            prediction["setupName"] = signal_payload.get("setup_name")
+            prediction["confidenceBreakdown"] = signal_payload.get("confidence_breakdown")
+            prediction["confidenceTier"] = signal_payload.get("tier")
+            prediction["history"] = signal_payload.get("history")
+            prediction["news"] = signal_payload.get("news")
+            prediction["calibratedConfidence"] = signal_payload.get("confidence")
+    except Exception as exc:
+        log.warning("core signal payload failed for %s: %s", symbol, exc)
+
     result = {
         "symbol": symbol,
         "interval": interval,
@@ -326,6 +443,7 @@ def _predict_locked(
         "strategy": strategy_mode,
         "mtf": mtf_context,
         "prediction": prediction,
+        "signal": signal_payload,
         "validation": validation,
         "calculator": calculator,
         "position_sizing": position_sizing,

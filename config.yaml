@@ -1,0 +1,89 @@
+# SmartFlow intraday SMC/ICT engine configuration
+# Secrets stay in environment variables; this file holds tunable strategy knobs.
+
+timezone: America/New_York
+
+kill_zones:
+  London: "02:00-05:00"
+  NewYork: "07:00-10:00"
+
+timeframes:
+  parent: ["weekly", "daily", "240min"]
+  structure: ["60min", "15min"]
+  setup: ["15min", "5min"]
+  execution: ["5min", "1min"]
+
+history:
+  lookback_days: 90
+  min_samples: 8
+  neutral_score: 0.45
+
+confidence:
+  weights:
+    shape_similarity: 0.15
+    setup_quality: 0.20
+    mtf_alignment: 0.20
+    history_score: 0.15
+    news_alignment: 0.10
+    session_quality: 0.10
+    volatility_fit: 0.05
+    spread_cost: 0.05
+  tiers:
+    low_max: 50
+    medium_max: 70
+  # calibrated_score = 100 * logistic(raw); identity until fit
+  calibration: identity
+
+risk:
+  min_rr: 1.5
+  max_sl_pips: 40
+  min_sl_vs_spread_mult: 3.0
+  atr_sl_buffer_mult: 0.25
+  tp1_r: 1.0
+  tp2_r_cap: 3.0
+  partial_fraction: 0.5
+  tiers:
+    low:
+      risk_pct: 0.0
+      trade: false
+    medium:
+      risk_pct: 0.35
+      trade: true
+    high:
+      risk_pct: 0.75
+      trade: true
+  max_risk_pct: 1.0
+  daily_loss_limit_pct: 3.0
+  daily_profit_target_pct: 2.0
+  max_trades_per_day: 3
+  max_consecutive_losses: 2
+  time_stop_hours: 4.0
+  expected_hold_hours: {min: 1.0, max: 4.0}
+  min_lot: 0.01
+  lot_step: 0.01
+  default_leverage: 100
+
+news:
+  provider: finnhub
+  block_before_minutes: 30
+  block_after_minutes: 15
+  widen_sl_atr_mult: 0.5
+  size_cut_factor: 0.5
+
+backtest:
+  spread_pips: 0.8
+  slippage_pips: 0.2
+  commission_per_lot: 0.0
+  paper_mode: true
+  drop_negative_expectancy: true
+  min_setup_samples: 8
+
+fuzzy:
+  ote_band: [0.55, 0.85]
+  displacement_atr_ideal: 1.5
+  fvg_atr_ideal: 0.35
+
+validity:
+  reject_same_leg_bos_choch: true
+  require_htf_bias_for_ict: true
+  require_killzone_for_ict: true

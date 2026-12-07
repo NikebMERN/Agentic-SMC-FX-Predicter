@@ -57,6 +57,26 @@ python run.py backup                   # database backup to backups/
 python run.py backtest EURUSD          # walk-forward backtest (or 'all')
 ```
 
+## Core SMC/ICT engine (`core/`)
+
+Pure, deterministic signal logic lives in [`core/`](core/) (no Flask/DB I/O):
+
+- `core/patterns/` — named SMC/ICT setups + validity filters
+- `core/fuzzy/` — adaptive swings + shape similarity
+- `core/mtf/` — W1→M1 alignment score
+- `core/history/` — 90d similar-setup matcher + Wilson `history_score`
+- `core/confidence/` — config-weighted + calibrated confidence breakdown
+- `core/risk/` — SL / TP1 / TP2, tiered sizing, daily loss/profit stops
+- `core/news/` — pluggable calendar (Finnhub default via `FINNHUB_API_KEY`)
+- `core/backtest/` — per-`setup_id` performance reports
+
+Tunables are in root [`config.yaml`](config.yaml) (kill zones, weights, risk caps,
+`min_samples`). Secrets stay in environment variables (see `.env.example`).
+
+`POST /analyze` returns a stable `signal` object (setup_id, tp1/tp2,
+`confidence_breakdown`, history, news) consumed by the web app and the thin
+Telegram client.
+
 ## What happens on a prediction request
 
 Whether it comes from the API (`POST /predict/<account_id>` or `POST /analyze`),
