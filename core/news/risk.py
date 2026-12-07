@@ -12,13 +12,14 @@ from services.news_filter import NewsEvent, is_high_impact_near, register_events
 
 @dataclass
 class NewsAssessment:
-    risk: str = "low"  # low|medium|high|block
+    risk: str = "low"  # low|medium|high|block|unavailable
     bias: float = 0.0  # -1..1 alignment-agnostic directional lean for base currency
     alignment: float = 0.0  # -1..1 vs technical direction
     items: list[dict[str, Any]] = field(default_factory=list)
     block: bool = False
     size_mult: float = 1.0
     widen_sl: bool = False
+    unavailable: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -29,6 +30,7 @@ class NewsAssessment:
             "block": self.block,
             "size_mult": self.size_mult,
             "widen_sl": self.widen_sl,
+            "unavailable": self.unavailable,
         }
 
 
@@ -76,8 +78,29 @@ def evaluate_news(
     after = int(cfg.get("block_after_minutes", 30))
     boost_cap = float(cfg.get("sentiment_boost_cap", 0.05))
 
-    calendar = provider.calendar(symbol, horizon_hours=horizon)
-    headlines = provider.headlines(symbol)
+    try:
+        calendar = provider.calendar(symbol, horizon_hours=horizon)
+        headlines = provider.headlines(symbol)
+    except Exception as exc:
+        provider._mark_unavailable(exc)
+        calendar, headlines = [], []
+
+    # Configured provider down / misconfigured → never fail-open as risk=low
+    if getattr(provider, "unavailable", False) and provider.name != "none":
+        return NewsAssessment(
+            risk="unavailable",
+            bias=0.0,
+            alignment=-0.15,  # modest confidence penalty
+            items=[{
+                "title": "news unavailable",
+                "impact": "medium",
+                "detail": getattr(provider, "last_error", None) or "provider error",
+            }],
+            block=False,
+            size_mult=0.75,
+            widen_sl=True,
+            unavailable=True,
+        )
 
     # Sync high-impact into legacy news_filter for intraday gates
     try:
@@ -133,9 +156,9 @@ def evaluate_news(
     alignment = 0.0
     if direction in ("bullish", "bearish") and bias != 0:
         alignment = bias if direction == "bullish" else -bias
-        # Cap boost
+        # Cap boost (news cannot overwhelm technicals)
         if alignment > 0:
-            alignment = min(alignment, boost_cap * 20)  # keep in -1..1 scale modestly
+            alignment = min(alignment, min(0.25, boost_cap * 20))
 
     if block:
         risk = "block"
@@ -162,4 +185,5 @@ def evaluate_news(
         block=block,
         size_mult=size_mult,
         widen_sl=widen,
+        unavailable=False,
     )

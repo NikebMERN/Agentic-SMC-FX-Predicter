@@ -54,6 +54,8 @@ class Headline:
 
 class NewsProvider(ABC):
     name: str = "base"
+    last_error: str | None = None
+    unavailable: bool = False
 
     @abstractmethod
     def calendar(self, symbol: str, horizon_hours: float = 4.0) -> list[CalendarEvent]:
@@ -63,11 +65,20 @@ class NewsProvider(ABC):
     def headlines(self, symbol: str, limit: int = 10) -> list[Headline]:
         ...
 
+    def _mark_ok(self) -> None:
+        self.last_error = None
+        self.unavailable = False
+
+    def _mark_unavailable(self, exc: Exception | str) -> None:
+        self.unavailable = True
+        self.last_error = str(exc)
+
 
 class NoneProvider(NewsProvider):
     name = "none"
 
     def calendar(self, symbol: str, horizon_hours: float = 4.0) -> list[CalendarEvent]:
+        self._mark_ok()
         return []
 
     def headlines(self, symbol: str, limit: int = 10) -> list[Headline]:
@@ -82,6 +93,7 @@ class FinnhubProvider(NewsProvider):
 
     def calendar(self, symbol: str, horizon_hours: float = 4.0) -> list[CalendarEvent]:
         if not self.api_key:
+            self._mark_unavailable("FINNHUB_API_KEY not configured")
             return []
         try:
             import urllib.request
@@ -115,8 +127,10 @@ class FinnhubProvider(NewsProvider):
                         previous=row.get("prev") or row.get("previous"),
                     )
                 )
+            self._mark_ok()
             return events
-        except Exception:
+        except Exception as exc:
+            self._mark_unavailable(exc)
             return []
 
     def headlines(self, symbol: str, limit: int = 10) -> list[Headline]:
@@ -132,6 +146,7 @@ class FMPProvider(NewsProvider):
 
     def calendar(self, symbol: str, horizon_hours: float = 4.0) -> list[CalendarEvent]:
         if not self.api_key:
+            self._mark_unavailable("FMP_API_KEY not configured")
             return []
         try:
             import urllib.request
@@ -146,6 +161,7 @@ class FMPProvider(NewsProvider):
             with urllib.request.urlopen(url, timeout=8) as resp:
                 data = json.loads(resp.read().decode())
             if not isinstance(data, list):
+                self._mark_unavailable("FMP calendar returned non-list payload")
                 return []
             out = []
             for row in data[:50]:
@@ -165,8 +181,10 @@ class FMPProvider(NewsProvider):
                         previous=row.get("previous"),
                     )
                 )
+            self._mark_ok()
             return out
-        except Exception:
+        except Exception as exc:
+            self._mark_unavailable(exc)
             return []
 
     def headlines(self, symbol: str, limit: int = 10) -> list[Headline]:

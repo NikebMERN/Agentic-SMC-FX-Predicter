@@ -382,6 +382,46 @@ def active_provider() -> str:
     return chain[0][0] if chain else "none"
 
 
+def drop_incomplete_last_bar(df: pd.DataFrame, interval: str | None = None) -> pd.DataFrame:
+    """Drop a still-forming last candle so MTF/LTF never leaks partial HTF bars.
+
+    Controlled by DataQualityThresholds.use_only_completed_candles (default True).
+    Heuristic: if the last bar's open is newer than ~90% of one bar period from now,
+    treat it as incomplete and drop it.
+    """
+    if df is None or df.empty or len(df) < 3:
+        return df
+    use_completed = True
+    try:
+        from schemas.threshold_schema import DataQualityThresholds
+        use_completed = bool(DataQualityThresholds().use_only_completed_candles)
+    except Exception:
+        use_completed = True
+    if not use_completed:
+        return df
+    try:
+        from datetime import datetime, timezone
+        last = df.index[-1]
+        now = pd.Timestamp.now(tz=timezone.utc)
+        if getattr(last, "tzinfo", None) is None:
+            last_utc = pd.Timestamp(last).tz_localize(
+                DATA_TZ, ambiguous=False, nonexistent="shift_forward"
+            ).tz_convert("UTC")
+        else:
+            last_utc = pd.Timestamp(last).tz_convert("UTC")
+        deltas = df.index.to_series().diff().dropna()
+        if deltas.empty:
+            return df
+        bar_seconds = float(deltas.median().total_seconds())
+        age = (now - last_utc).total_seconds()
+        # If last bar started less than 90% of a bar ago, it is still forming
+        if age < bar_seconds * 0.9:
+            return df.iloc[:-1].copy()
+    except Exception:
+        return df
+    return df
+
+
 def get_data(symbol: str, interval: str = INTERVAL, fetch: bool = True) -> tuple[pd.DataFrame, str]:
     """Return (ohlc_frame, source) for a pair.
 
@@ -430,7 +470,7 @@ def get_data(symbol: str, interval: str = INTERVAL, fetch: bool = True) -> tuple
                     diagnostics["warnings"] = warnings
                     _record_provider(provider, True, detail)
                     log.info("Fetched %d candles for %s @ %s via %s", len(df), symbol, interval, provider)
-                    return df, provider
+                    return drop_incomplete_last_bar(df, interval), provider
                 except Exception as exc:
                     detail = f"{fetcher.__name__} attempt {attempt}/{PROVIDER_RETRIES}: {exc}"
                     diagnostics["attempts"].append({"provider": provider, "ok": False, "detail": detail})
@@ -448,7 +488,7 @@ def get_data(symbol: str, interval: str = INTERVAL, fetch: bool = True) -> tuple
             record_success("fetch")
         except Exception:
             pass
-        return cached, "cache"
+        return drop_incomplete_last_bar(cached, interval), "cache"
 
     resampled = _resample_cached(symbol, interval)
     if resampled is not None:
@@ -465,7 +505,7 @@ def get_data(symbol: str, interval: str = INTERVAL, fetch: bool = True) -> tuple
             "ok": True,
             "detail": f"{len(cached)} candles resampled from {source_interval}",
         })
-        return cached, "resampled_cache"
+        return drop_incomplete_last_bar(cached, interval), "resampled_cache"
 
     for coarse in COARSE_CACHE_FALLBACKS.get(interval, ()):
         coarse_df = load_cached(symbol, coarse)
@@ -485,7 +525,7 @@ def get_data(symbol: str, interval: str = INTERVAL, fetch: bool = True) -> tuple
             "detail": f"{len(coarse_df)} candles from {coarse} used for {interval}",
         })
         log.info("Using %s cache as stand-in for %s/%s (%d bars)", coarse, symbol, interval, len(coarse_df))
-        return coarse_df, "coarse_cache"
+        return drop_incomplete_last_bar(coarse_df, interval), "coarse_cache"
 
     try:
         from services.health_monitor import record_failure

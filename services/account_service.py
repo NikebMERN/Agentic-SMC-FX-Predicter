@@ -60,10 +60,14 @@ def set_default_account(user_id: int, account_id: int):
     finally:
         db.close()
 
-def update_balance(account_id: int, new_balance: float):
+def update_balance(account_id: int, new_balance: float, user_id: int | None = None):
+    """Update balance. When ``user_id`` is set, only that owner's account may change."""
     db = SessionLocal()
     try:
-        acct = db.query(Account).filter(Account.id == account_id).first()
+        q = db.query(Account).filter(Account.id == account_id)
+        if user_id is not None:
+            q = q.filter(Account.user_id == user_id)
+        acct = q.first()
         if not acct:
             return None
         acct.balance = new_balance
@@ -72,10 +76,14 @@ def update_balance(account_id: int, new_balance: float):
     finally:
         db.close()
 
-def delete_account(account_id: int):
+def delete_account(account_id: int, user_id: int | None = None):
+    """Delete account. When ``user_id`` is set, only that owner's account may be deleted."""
     db = SessionLocal()
     try:
-        acct = db.query(Account).filter(Account.id == account_id).first()
+        q = db.query(Account).filter(Account.id == account_id)
+        if user_id is not None:
+            q = q.filter(Account.user_id == user_id)
+        acct = q.first()
         if not acct:
             return False
         db.delete(acct)
