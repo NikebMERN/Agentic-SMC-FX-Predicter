@@ -102,7 +102,7 @@ def build_prediction_response(
     if validation and validation.get("warnings"):
         invalid_reasons.extend(validation["warnings"])
 
-    return {
+    payload = {
         "pair": to_display_pair(symbol),
         "oandaInstrument": to_oanda_instrument(symbol),
         "tradingStyle": style,
@@ -147,3 +147,20 @@ def build_prediction_response(
         "createdAt": datetime.now(timezone.utc).isoformat(),
         "validation": validation,
     }
+    # Core signal bundle (setup / confidence breakdown / plan / news)
+    signal_v2 = decision.get("signal_v2") or analysis.get("signal_v2")
+    if signal_v2:
+        payload["setup"] = signal_v2.get("setup")
+        payload["confidenceBreakdown"] = signal_v2.get("confidence")
+        payload["plan"] = signal_v2.get("plan")
+        payload["news"] = signal_v2.get("news")
+        payload["mtfAlignment"] = signal_v2.get("mtf_alignment")
+        payload["warnings"] = signal_v2.get("warnings") or []
+        payload["disclaimer"] = signal_v2.get("disclaimer") or DISCLAIMER
+        # Prefer calibrated 0-100 score when present (also keep legacy 0-1 confidence)
+        conf = signal_v2.get("confidence") or {}
+        if conf.get("score") is not None:
+            payload["confidenceScore"] = conf.get("score")
+            payload["confidenceTier"] = conf.get("tier")
+            payload["sampleSize"] = conf.get("sample_size")
+    return payload

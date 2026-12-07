@@ -10,7 +10,7 @@ from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandle
 from services.user_access import decrement_quota, increment_quota, can_use_predictions, DEFAULT_SIGNALS_QUOTA
 from engine.data import normalize_symbol
 from engine.risk_calc import calculate_lot_from_market
-from engine.pipeline import predict_symbol, format_result_text
+from services.core_api_client import analyze_pair, format_signal_message
 from services.prediction_record import record_prediction_from_result
 from services.telegram_link import get_user_by_chat, get_or_register_telegram_user, redeem_link_code, unlink_user
 from services.user_feedback_service import submit_feedback
@@ -24,6 +24,22 @@ from utils.telegram_http import build_httpx_request, build_httpx_request_for_upd
 log = get_logger("bot")
 
 _SEND_RETRIES = 3
+
+# Per-chat thin-client preferences (balance/risk/target/pause/confidence)
+_CHAT_PREFS: dict[str, dict] = {}
+
+
+def _prefs(chat_id: str) -> dict:
+    return _CHAT_PREFS.setdefault(
+        str(chat_id),
+        {
+            "balance": 1000.0,
+            "risk_pct": 0.5,
+            "daily_target_pct": 2.0,
+            "paused": False,
+            "min_confidence": 50.0,
+        },
+    )
 
 
 async def _send_with_retry(coro_factory, *, label: str = "message"):
@@ -109,7 +125,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "SmartFlow AI — SMC/ICT signal engine.\n\n"
         + welcome
         + f"\n\n{DISCLAIMER}\n\n"
-        "Commands: /predict EURUSD, /pairs, /feedback, /link CODE, /unlink"
+        "Commands: /signal EURUSD, /scan, /predict, /pairs, /setbalance, "
+        "/setrisk, /target, /news, /stats, /pause, /feedback, /link CODE, /unlink"
     )
     sent = await safe_reply(update.message, text, reply_markup=_pair_keyboard())
     if sent is None:
@@ -182,11 +199,22 @@ async def feedback_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await safe_reply(update.message, msg if ok else f"Could not save feedback: {msg}")
 
 
-async def _run_prediction(symbol: str, send_status, send_result, user_id: int | None = None):
+async def _run_prediction(
+    symbol: str,
+    send_status,
+    send_result,
+    user_id: int | None = None,
+    chat_id: str | None = None,
+):
     try:
         symbol = normalize_symbol(symbol)
     except ValueError as exc:
         await send_result(f"Error: {exc}")
+        return
+
+    prefs = _prefs(chat_id or "default")
+    if prefs.get("paused"):
+        await send_result("Trading paused. Use /pause off to resume.")
         return
 
     ks_ok, ks_msg = await asyncio.to_thread(_check_kill_switch, symbol)
@@ -206,15 +234,25 @@ async def _run_prediction(symbol: str, send_status, send_result, user_id: int | 
             return
 
     await send_status(
-        f"Analyzing {symbol}...\n"
-        "1. Pulling the latest candles\n"
-        "2. Detecting valid SMC/ICT signals\n"
-        "3. Running meta-model quality gate\n"
-        "4. Aggregating the decision\n\n"
+        f"Analyzing {symbol} via core API...\n"
+        "1. Pulling candles\n"
+        "2. Named SMC/ICT setups\n"
+        "3. Confidence + risk plan\n"
+        "4. News filter\n\n"
         "This takes a moment."
     )
     try:
-        result = await asyncio.to_thread(predict_symbol, symbol)
+        result = await asyncio.to_thread(analyze_pair, symbol)
+        # Respect user confidence threshold for push-style presentation
+        signal = result.get("signal_v2") or (result.get("prediction") or {})
+        conf = (signal.get("confidence") if isinstance(signal, dict) else None) or {}
+        score = float(conf.get("score") or ((result.get("decision") or {}).get("confidence") or 0) * 100)
+        if score < float(prefs.get("min_confidence", 50)):
+            await send_result(
+                f"{symbol}: score {score:.0f} below your threshold "
+                f"({prefs.get('min_confidence')}). Watch only.\n\n{DISCLAIMER}"
+            )
+            return
         review = await asyncio.to_thread(
             record_prediction_from_result,
             user_id=user_id,
@@ -222,12 +260,11 @@ async def _run_prediction(symbol: str, send_status, send_result, user_id: int | 
             horizon="intraday",
             source="telegram",
         )
-        text = format_result_text(result, markdown=True)
+        text = format_signal_message(result)
         action = (result.get("decision") or {}).get("action", "")
         if action == "WAIT_FOR_CONFIRMATION":
             text += (
-                "\n\n_We'll notify you here and in the web app when this setup confirms "
-                "so you can enter the trade._"
+                "\n\nWe'll notify you when this setup confirms so you can enter the trade."
             )
         if user_id and quota_msg:
             text += f"\n\n({quota_msg})"
@@ -265,17 +302,20 @@ async def handle_pair_selection(update: Update, context: ContextTypes.DEFAULT_TY
         except Exception:
             await safe_reply(query.message, text)
 
-    await _run_prediction(symbol, send_status, send_result, user.id)
+    await _run_prediction(
+        symbol, send_status, send_result, user.id, chat_id=str(query.message.chat_id),
+    )
 
 
 async def predict_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await safe_reply(update.message, "Usage: /predict EURUSD", reply_markup=_pair_keyboard())
+        await safe_reply(update.message, "Usage: /signal EURUSD (or /predict)", reply_markup=_pair_keyboard())
         return
     tg = update.effective_user
+    chat_id = str(update.effective_chat.id)
     user = await asyncio.to_thread(
         get_or_register_telegram_user,
-        str(update.effective_chat.id),
+        chat_id,
         tg.username if tg else None,
         tg.first_name if tg else None,
     )
@@ -288,14 +328,136 @@ async def predict_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async def send_result(text):
         try:
             if status_msg:
-                if await safe_edit(status_msg, text, parse_mode="Markdown") is None:
-                    await safe_reply(update.message, text, parse_mode="Markdown")
+                if await safe_edit(status_msg, text) is None:
+                    await safe_reply(update.message, text)
             else:
-                await safe_reply(update.message, text, parse_mode="Markdown")
+                await safe_reply(update.message, text)
         except Exception:
             await safe_reply(update.message, text)
 
-    await _run_prediction(context.args[0], send_status, send_result, user.id)
+    await _run_prediction(context.args[0], send_status, send_result, user.id, chat_id=chat_id)
+
+
+async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Alias for /predict — primary thin-client signal command."""
+    await predict_command(update, context)
+
+
+async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    prefs = _prefs(str(update.effective_chat.id))
+    if prefs.get("paused"):
+        await safe_reply(update.message, "Paused. /pause off to resume.")
+        return
+    pairs = get_supported_pairs()[:6]
+    await safe_reply(update.message, f"Scanning {', '.join(pairs)}...")
+    lines = ["Scan results (above your confidence threshold only):"]
+    for pair in pairs:
+        try:
+            result = await asyncio.to_thread(analyze_pair, pair)
+            signal = result.get("signal_v2") or {}
+            conf = signal.get("confidence") or {}
+            score = float(conf.get("score") or 0)
+            if score < float(prefs.get("min_confidence", 50)):
+                continue
+            setup = signal.get("setup") or {}
+            action = (result.get("decision") or {}).get("action")
+            lines.append(
+                f"• {pair}: {action} {score:.0f}/100 "
+                f"{setup.get('name') or ''} {setup.get('direction') or ''}".strip()
+            )
+        except Exception as exc:
+            lines.append(f"• {pair}: error ({exc})")
+    if len(lines) == 1:
+        lines.append("No pairs currently above your confidence threshold.")
+    lines.append(f"\n{DISCLAIMER}")
+    await safe_reply(update.message, "\n".join(lines))
+
+
+async def setbalance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await safe_reply(update.message, "Usage: /setbalance 1000")
+        return
+    try:
+        bal = float(context.args[0].replace(",", ""))
+        if bal <= 0:
+            raise ValueError("positive required")
+    except ValueError:
+        await safe_reply(update.message, "Balance must be a positive number.")
+        return
+    _prefs(str(update.effective_chat.id))["balance"] = bal
+    await safe_reply(update.message, f"Balance set to ${bal:.2f}")
+
+
+async def setrisk_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await safe_reply(update.message, "Usage: /setrisk 0.5  (percent of balance)")
+        return
+    try:
+        risk = float(str(context.args[0]).removesuffix("%"))
+        if not 0 < risk <= 5:
+            raise ValueError("range")
+    except ValueError:
+        await safe_reply(update.message, "Risk must be between 0 and 5 (%).")
+        return
+    _prefs(str(update.effective_chat.id))["risk_pct"] = risk
+    await safe_reply(update.message, f"Risk per trade set to {risk}%")
+
+
+async def target_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await safe_reply(update.message, "Usage: /target 2  (daily profit %)")
+        return
+    try:
+        tgt = float(str(context.args[0]).removesuffix("%"))
+        if not 0 < tgt <= 20:
+            raise ValueError("range")
+    except ValueError:
+        await safe_reply(update.message, "Target must be between 0 and 20 (%).")
+        return
+    _prefs(str(update.effective_chat.id))["daily_target_pct"] = tgt
+    await safe_reply(update.message, f"Daily profit target set to {tgt}%")
+
+
+async def news_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    symbol = context.args[0] if context.args else "EURUSD"
+    try:
+        from core.news.risk import evaluate_news
+        assessment = await asyncio.to_thread(evaluate_news, normalize_symbol(symbol), None)
+        lines = [f"News for {symbol}: risk={assessment.risk}"]
+        for item in (assessment.items or [])[:8]:
+            lines.append(f"• {item.get('title')} ({item.get('impact')})")
+        if len(lines) == 1:
+            lines.append("No upcoming calendar items from configured provider.")
+        await safe_reply(update.message, "\n".join(lines))
+    except Exception as exc:
+        await safe_reply(update.message, f"News lookup failed: {exc}")
+
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    prefs = _prefs(str(update.effective_chat.id))
+    await safe_reply(
+        update.message,
+        "Your settings:\n"
+        f"Balance: ${prefs['balance']:.2f}\n"
+        f"Risk: {prefs['risk_pct']}%\n"
+        f"Daily target: {prefs['daily_target_pct']}%\n"
+        f"Min confidence: {prefs['min_confidence']}\n"
+        f"Paused: {prefs['paused']}\n\n"
+        "Per-setup expectancy comes from the web Performance page / backtests.",
+    )
+
+
+async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    prefs = _prefs(str(update.effective_chat.id))
+    arg = (context.args[0].lower() if context.args else "")
+    if arg in {"off", "0", "false", "resume"}:
+        prefs["paused"] = False
+        await safe_reply(update.message, "Resumed — signals enabled.")
+    elif arg in {"on", "1", "true"} or not arg:
+        prefs["paused"] = True
+        await safe_reply(update.message, "Paused — use /pause off to resume.")
+    else:
+        await safe_reply(update.message, "Usage: /pause [on|off]")
 
 
 async def pairs_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -396,6 +558,14 @@ def build_application():
     )
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("predict", predict_command))
+    application.add_handler(CommandHandler("signal", signal_command))
+    application.add_handler(CommandHandler("scan", scan_command))
+    application.add_handler(CommandHandler("setbalance", setbalance_command))
+    application.add_handler(CommandHandler("setrisk", setrisk_command))
+    application.add_handler(CommandHandler("target", target_command))
+    application.add_handler(CommandHandler("news", news_command))
+    application.add_handler(CommandHandler("stats", stats_command))
+    application.add_handler(CommandHandler("pause", pause_command))
     application.add_handler(CommandHandler("pairs", pairs_command))
     application.add_handler(CommandHandler("link", link_command))
     application.add_handler(CommandHandler("unlink", unlink_command))

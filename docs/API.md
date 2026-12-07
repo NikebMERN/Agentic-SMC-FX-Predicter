@@ -23,6 +23,19 @@ secrets and HTTPS.
 - `POST /close-trade/<trade_id>`
 - Live quote/stream under `/api/market/live/*` and `/api/market/stream/*`
 
+### Enriched signal fields (`POST /analyze`)
+
+In addition to the legacy prediction schema, responses may include:
+
+- `prediction.setup` — named SMC/ICT setup (`name`, `direction`, `zone`, `quality_score`, `shape_similarity`)
+- `prediction.confidenceBreakdown` — calibrated 0–100 score, `tier`, component `breakdown`, `sample_size`
+- `prediction.plan` — entry/SL/TP1/TP2, pips, RR, lot size, risk %
+- `prediction.news` — `risk`, `alignment`, influencing `items`
+- `prediction.mtfAlignment` — 0–1 multi-timeframe agreement
+- top-level `signal_v2` / `named_setups_found` on the full pipeline result
+
+Telegram should call this API via `CORE_API_BASE_URL` (see `services/core_api_client.py`).
+
 ## Reviews, confirmations and notifications
 
 - `GET /my/reviews`, `/my/history`

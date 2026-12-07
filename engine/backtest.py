@@ -99,6 +99,18 @@ def run_backtest(
         analysis["structure_atr"] = float(analysis.get("atr") or 0)
         analysis["spread_pips"] = spread_pips
         decision = confluence.decide(analysis, ml_signal=None, thresholds=thresholds)
+        setup_name = None
+        try:
+            from core.pipeline import detect_setups
+            from core.setups.registry import best_setup
+            found = detect_setups(analysis, strategy_mode="both")
+            best = best_setup(found)
+            if best and best.found:
+                setup_name = best.name
+                decision = dict(decision)
+                decision["named_setup"] = best.to_dict()
+        except Exception:
+            setup_name = None
         action = decision["action"]
         from engine.confluence import ACTION_NO_TRADE, ACTION_WAIT, is_trade_action, trade_side_from_action
 
@@ -248,6 +260,7 @@ def run_backtest(
             "hold_hours": round(hold_bars * bar_minutes / 60.0, 3),
             "lots": lots,
             "pnl": round(pnl, 2),
+            "setup_name": setup_name or "unattributed",
         })
 
     wins = sum(1 for t in trades if t["outcome"] == "win")
@@ -294,4 +307,10 @@ def run_backtest(
             "commission_per_lot": commission_per_lot,
         },
         "trade_log": trades[:50],
+        "setup_report": __import__(
+            "core.backtest_report", fromlist=["summarize_by_setup"]
+        ).summarize_by_setup(trades),
+        "disclaimer": (
+            "Signals and backtests are probabilistic simulations — not financial advice."
+        ),
     }

@@ -354,6 +354,14 @@ def _train_pair_group(
 
 
 def _finalize_run(run_id, status, pairs_processed, models_created, models_promoted, errors):
+    # Recalibrate confidence formula when outcome log is rich enough
+    try:
+        from core.confidence.retrain import recalibrate_confidence
+        cal = recalibrate_confidence()
+        log.info("Confidence recalibration: %s", cal)
+    except Exception as exc:
+        log.debug("confidence recalibration skipped: %s", exc)
+
     db = SessionLocal()
     try:
         run = db.query(TrainingRun).filter(TrainingRun.id == run_id).first()
