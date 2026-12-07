@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import httpx
+import requests
 
 from core.config_loader import get_section
 from core.types import NewsContext
@@ -21,25 +21,26 @@ class NewsProvider(ABC):
 class FinnhubProvider(NewsProvider):
     """Finnhub economic calendar (requires FINNHUB_API_KEY)."""
 
-    def __init__(self, api_key: str | None = None, client: httpx.Client | None = None):
+    def __init__(self, api_key: str | None = None, session: requests.Session | None = None):
         self.api_key = api_key or os.getenv("FINNHUB_API_KEY", "")
-        self._client = client
+        self._session = session
 
     def upcoming_events(self, symbol: str, horizon_hours: float = 4.0) -> list[dict[str, Any]]:
         if not self.api_key:
             return []
         now = datetime.now(timezone.utc)
         end = now + timedelta(hours=horizon_hours)
-        owns = self._client is None
-        client = self._client or httpx.Client(timeout=15.0)
+        owns = self._session is None
+        session = self._session or requests.Session()
         try:
-            resp = client.get(
+            resp = session.get(
                 "https://finnhub.io/api/v1/calendar/economic",
                 params={
                     "from": now.strftime("%Y-%m-%d"),
                     "to": end.strftime("%Y-%m-%d"),
                     "token": self.api_key,
                 },
+                timeout=15.0,
             )
             if resp.status_code >= 400:
                 return []
@@ -73,7 +74,7 @@ class FinnhubProvider(NewsProvider):
             return []
         finally:
             if owns:
-                client.close()
+                session.close()
 
 
 class MemoryProvider(NewsProvider):

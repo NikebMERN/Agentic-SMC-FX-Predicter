@@ -6,6 +6,8 @@
 - [x] API liveness/readiness endpoints exist.
 - [x] Both frontends build; user frontend lint passes.
 - [x] Route-level lazy loading and loading fallbacks are enabled.
+- [x] Shared `/analyze` `signal` contract (setup_id, TP1/TP2, confidence breakdown, history, news).
+- [x] Root `config.yaml` + Finnhub news key (`FINNHUB_API_KEY`) wired for production.
 - [ ] Complete post-upgrade 210-test CI run finishes without timeout.
 - [ ] React Router high-severity audit findings are resolved.
 
