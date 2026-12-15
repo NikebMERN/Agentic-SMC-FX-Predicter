@@ -14,6 +14,27 @@ from services.threshold_service import resolve_thresholds_model
 from utils.config import DATA_TZ
 
 
+def _spans_weekend(start, end) -> bool:
+    """True when [start, end] (DATA_TZ clock) includes a Saturday."""
+    start, end = pd.Timestamp(start), pd.Timestamp(end)
+    if (end - start).days >= 7:
+        return False  # longer than a weekend: a real gap
+    day = start.normalize()
+    while day <= end:
+        if day.weekday() == 5:
+            return True
+        day += pd.Timedelta(days=1)
+    return False
+
+
+def _fx_market_closed(now_utc) -> bool:
+    try:
+        from services.pair_ranking import market_closed
+        return bool(market_closed(now_utc.to_pydatetime()))
+    except Exception:
+        return False
+
+
 def validate_candles(
     df: pd.DataFrame,
     symbol: str,
@@ -92,7 +113,10 @@ def validate_candles(
     else:
         last_utc = last_ts.tz_convert("UTC")
     age_min = (now - last_utc).total_seconds() / 60.0
-    if age_min > stale_max:
+    market_closed = _fx_market_closed(now)
+    if market_closed:
+        errors.append("FX market is closed (Fri 17:00 - Sun 17:00 New York): no new signals")
+    elif age_min > stale_max:
         # Hard-fail: stale feed must block signal generation (not warning-only).
         errors.append(
             f"Last candle is {age_min:.0f} min old (stale threshold {stale_max:.0f} min)"
@@ -109,6 +133,8 @@ def validate_candles(
         if not deltas.empty:
             median = deltas.median()
             gaps = deltas[deltas > median * 2.5]
+            # The weekly close (Fri 17:00 -> Sun 17:00 NY) is not a data gap.
+            gaps = gaps[[not _spans_weekend(end - delta, end) for end, delta in gaps.items()]]
             gap_count = len(gaps)
             missing_candle_estimate = int(sum(max(0, round(delta / median) - 1) for delta in gaps))
             if gap_count:
@@ -138,6 +164,8 @@ def validate_candles(
         "errors": errors,
         "candle_count": n,
         "last_candle_age_minutes": round(age_min, 1),
+        "last_candle_utc": last_utc.isoformat(),
+        "market_closed": market_closed,
         "quality": {
             "duplicate_count": duplicate_count,
             "missing_value_count": missing_values,

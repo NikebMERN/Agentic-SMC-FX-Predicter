@@ -69,24 +69,10 @@ export default function NotificationBell() {
     }
   }
 
-  async function requestQuota() {
+  function requestQuota() {
     setQuotaMsg("");
-    setLoading(true);
-    try {
-      const data = await api("/my/quota-request", {
-        method: "POST",
-        body: JSON.stringify({
-          message: profile?.signals_remaining === 0
-            ? "Free trial quota exhausted — please add more predictions."
-            : "Requesting additional prediction quota.",
-        }),
-      });
-      setQuotaMsg(data.message || "Request sent.");
-    } catch (err) {
-      setQuotaMsg(err.message || "Could not send request.");
-    } finally {
-      setLoading(false);
-    }
+    setOpen(false);
+    navigate("/settings");
   }
 
   async function openItem(n) {

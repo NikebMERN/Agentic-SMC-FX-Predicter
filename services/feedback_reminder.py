@@ -1,6 +1,6 @@
 # services/feedback_reminder.py
-"""Optional nudge for users to record whether they entered a trade signal."""
-from datetime import datetime
+"""Ask for the result of trades the user entered (never for signals they did not take)."""
+from datetime import datetime, timedelta
 
 from db.models import PredictionReview, User
 from db.session import SessionLocal
@@ -11,14 +11,16 @@ from utils.logger import get_logger
 
 log = get_logger("services.feedback_reminder")
 
+ENTRY_GRACE = timedelta(hours=24)
+
 
 def _feedback_message(review: PredictionReview, user: User | None) -> str:
     name = user.username if user else "trader"
     return assert_safe_wording(
-        f"Hi {name}, optional check-in for your {review.symbol} signal "
-        f"({review.predicted_action} @ {review.entry_price}).\n"
-        f"Did you enter this trade? Reply on the web app or use:\n"
-        f"/feedback {review.id} SUCCESSFUL|FAILED|DID_NOT_TAKE\n\n"
+        f"Hi {name}, how did your {review.symbol} trade go "
+        f"({review.predicted_action} @ {review.entry_price})?\n"
+        f"Record the result on the web app or use:\n"
+        f"/feedback {review.id} SUCCESSFUL|FAILED|UNCLEAR\n\n"
         f"{DISCLAIMER}"
     )
 
@@ -57,13 +59,19 @@ def send_due_feedback_reminders() -> int:
             row = db.query(PredictionReview).filter(PredictionReview.id == review.id).first()
             if not row or row.feedback_reminder_sent:
                 continue
-            if row.user_feedback:
-                from services.feedback_fields import split_feedback_fields
-                te, oc = split_feedback_fields(row.user_feedback)
-                if oc or te == "DID_NOT_TAKE":
+            from services.feedback_fields import split_feedback_fields
+            te, oc = split_feedback_fields(row.user_feedback)
+            if oc or te == "DID_NOT_TAKE":
+                row.feedback_reminder_sent = True
+                db.commit()
+                continue
+            if te != "ENTERED":
+                # Not marked as entered: never ask about it. Keep waiting a day in
+                # case the user records the entry late, then stop checking.
+                if row.feedback_due_at and row.feedback_due_at < datetime.utcnow() - ENTRY_GRACE:
                     row.feedback_reminder_sent = True
                     db.commit()
-                    continue
+                continue
 
             user = db.query(User).filter(User.id == row.user_id).first()
             msg = _feedback_message(row, user)

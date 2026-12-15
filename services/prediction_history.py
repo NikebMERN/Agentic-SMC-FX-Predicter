@@ -162,10 +162,17 @@ def get_review_candles(user_id: int, review_id: int, bars: int = 48) -> dict | N
                 df = df.tail(bars)
             candles = _df_to_candles(df, bars)
 
+        from services.prediction_record import load_chart
+        chart = load_chart(review_id)
+        if chart and chart.get("candles"):
+            chart = dict(chart)
+            chart["after"] = _candles_after(review.symbol, chart.get("interval") or review.interval,
+                                            chart["candles"][-1]["time"])
         return {
             "review_id": review_id,
             "symbol": review.symbol,
             "interval": review.interval or "60min",
+            "chart": chart,
             "candles": candles[-bars:],
             "source": source,
             "entry_price": review.entry_price,
@@ -178,3 +185,21 @@ def get_review_candles(user_id: int, review_id: int, bars: int = 48) -> dict | N
         }
     finally:
         db.close()
+
+
+def _candles_after(symbol: str, interval: str | None, last_epoch: int, limit: int = 48) -> list[dict]:
+    """Cached candles that closed after the prediction: shows how it played out."""
+    from engine.chart_overlays import _epoch
+    try:
+        df, _ = get_data(symbol, interval or "60min", fetch=False)
+    except Exception:
+        return []
+    out = []
+    for ts, row in df.iterrows():
+        e = _epoch(ts)
+        if e and e > last_epoch:
+            out.append({"time": e, "open": float(row["Open"]), "high": float(row["High"]),
+                        "low": float(row["Low"]), "close": float(row["Close"])})
+            if len(out) >= limit:
+                break
+    return out

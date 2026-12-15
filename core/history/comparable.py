@@ -7,6 +7,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
 from core.config_loader import section
+from utils.logger import get_logger
+
+log = get_logger("core.history.comparable")
 
 
 def wilson_lower_bound(wins: int, n: int, z: float = 1.96) -> float:
@@ -77,63 +80,82 @@ def _load_db_cases(
     pair: str,
     lookback_days: int,
 ) -> list[ComparableCase]:
+    """Resolved past predictions of the same setup/direction/pair from the database.
+
+    Only predictions with a SignalOutcome (TP/SL hit, or the time-stop exit at the
+    actual price) count; a time-stop case is a win when its R multiple is positive.
+    """
     try:
-        from db.models import db, PredictionReview
-    except Exception:
-        return []
-    try:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
-        # Soft match on stored setup name in meta / reasoning when available
-        q = (
-            db.session.query(PredictionReview)
-            .filter(PredictionReview.created_at >= cutoff)
-            .order_by(PredictionReview.created_at.desc())
-            .limit(500)
-        )
-        rows = q.all()
-    except Exception:
+        import json
+        from db.models import PredictionReview, SignalOutcome
+        from db.session import SessionLocal
+    except Exception as exc:
+        log.warning("comparable history: database unavailable (%s)", exc)
         return []
 
-    out: list[ComparableCase] = []
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).replace(tzinfo=None)
     pair_n = pair.upper().replace("/", "").replace("_", "")
-    for row in rows:
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(PredictionReview, SignalOutcome)
+            .join(SignalOutcome, SignalOutcome.prediction_id == PredictionReview.id)
+            .filter(PredictionReview.created_at >= cutoff)
+            .filter(PredictionReview.symbol == pair_n)
+            .order_by(PredictionReview.created_at.desc())
+            .limit(2000)
+            .all()
+        )
+    except Exception as exc:
+        log.warning("comparable history query failed: %s", exc)
+        return []
+    finally:
+        db.close()
+
+    out: list[ComparableCase] = []
+    for review, so in rows:
         try:
-            sym = (getattr(row, "symbol", None) or "").upper().replace("/", "").replace("_", "")
-            if pair_n and sym and sym != pair_n:
-                continue
-            meta = getattr(row, "meta_json", None) or getattr(row, "feature_snapshot", None) or {}
-            if isinstance(meta, str):
-                import json
-                meta = json.loads(meta)
-            setup = (meta or {}).get("setup_name") or getattr(row, "setup_name", None)
-            if setup and setup != setup_name:
-                continue
-            dir_ = (meta or {}).get("direction") or getattr(row, "predicted_direction", None)
-            if dir_ and str(dir_).lower() not in {direction, direction[:4]}:
-                # allow BUY/SELL mapping
-                mapped = "bullish" if str(dir_).upper() in {"BUY", "BUY_BIAS", "BULLISH"} else (
-                    "bearish" if str(dir_).upper() in {"SELL", "SELL_BIAS", "BEARISH"} else None
-                )
-                if mapped != direction:
-                    continue
-            outcome = getattr(row, "outcome", None) or (meta or {}).get("outcome")
-            won = str(outcome).lower() in {"win", "tp", "success", "1", "true"}
-            r_mult = float((meta or {}).get("r_multiple") or getattr(row, "r_multiple", 0) or 0)
-            out.append(
-                ComparableCase(
-                    setup_name=setup_name,
-                    direction=direction,
-                    pair=sym or pair_n,
-                    session=(meta or {}).get("session"),
-                    won=won,
-                    r_multiple=r_mult,
-                    when=getattr(row, "created_at", None),
-                    htf_bias=(meta or {}).get("htf_bias"),
-                )
-            )
-        except Exception:
+            features = json.loads(review.features_json or "{}")
+        except (TypeError, ValueError):
+            features = {}
+        if (features.get("named_setup") or None) != setup_name:
             continue
+        mapped = _normalize_direction(so.rule_direction or review.direction or review.predicted_action)
+        if mapped != direction:
+            continue
+        outcome = (so.outcome or "").upper()
+        r_mult = float(so.r_multiple or 0.0)
+        if outcome in {"TP_BEFORE_SL", "TP"}:
+            won = True
+        elif outcome in {"SL_BEFORE_TP", "SL"}:
+            won = False
+        elif outcome in {"EXPIRED", "TIME_OUT"}:
+            won = r_mult > 0
+        else:
+            continue  # neutral / unresolved
+        when = review.created_at
+        out.append(
+            ComparableCase(
+                setup_name=setup_name,
+                direction=direction,
+                pair=pair_n,
+                session=features.get("session"),
+                won=won,
+                r_multiple=r_mult,
+                when=when.replace(tzinfo=timezone.utc) if when else None,
+                htf_bias=features.get("htf_bias"),
+            )
+        )
     return out
+
+
+def _normalize_direction(value) -> str | None:
+    v = str(value or "").upper()
+    if v in {"BUY", "BUY_BIAS", "BULLISH", "LONG"} or v.startswith("BUY"):
+        return "bullish"
+    if v in {"SELL", "SELL_BIAS", "BEARISH", "SHORT"} or v.startswith("SELL"):
+        return "bearish"
+    return None
 
 
 def score_comparable_history(

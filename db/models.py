@@ -530,6 +530,31 @@ class ShadowEvaluation(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
 
 
+class UserPreference(Base):
+    """Per-user trading preferences shared by the website and the Telegram bot (JSON)."""
+    __tablename__ = 'user_preferences'
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), primary_key=True)
+    data = Column(Text, nullable=False, default='{}')
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class QuotaRequest(Base):
+    """A user's request for more predictions; an admin approves (with an amount) or rejects it."""
+    __tablename__ = 'quota_requests'
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    requested_amount = Column(Integer, nullable=False)
+    reason = Column(Text, nullable=True)
+    source = Column(String(16), default='web', nullable=False)
+    status = Column(String(16), default='pending', nullable=False, index=True)  # pending|approved|rejected|cancelled
+    granted_amount = Column(Integer, nullable=True)
+    admin_id = Column(Integer, ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    admin_note = Column(Text, nullable=True)
+    quota_before = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    decided_at = Column(DateTime, nullable=True)
+
+
 class Notification(Base):
     __tablename__ = 'notifications'
     id = Column(Integer, primary_key=True)

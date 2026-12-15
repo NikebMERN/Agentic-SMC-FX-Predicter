@@ -3,27 +3,37 @@ import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { api } from "../api/client.js";
 import { useAuth } from "../context/auth.js";
 import ApprovedRoute from "../components/ApprovedRoute.jsx";
-import MarketChart from "../components/MarketChart.jsx";
+import AnalysisChart from "../components/AnalysisChart.jsx";
+import AnalysisOptions from "../components/AnalysisOptions.jsx";
 import TradeEntryFeedback from "../components/TradeEntryFeedback.jsx";
+import RiskPlanner from "../components/RiskPlanner.jsx";
+import { pipSizeFor } from "../utils/riskMath.js";
 import { isTradeAction } from "../utils/tradeActions.js";
 
-const MODES = [
-  { value: "mtf", label: "Multi-TF (auto by trading style)" },
-  { value: "5min", label: "Single TF: 5min" },
-  { value: "15min", label: "Single TF: 15min" },
-  { value: "30min", label: "Single TF: 30min" },
-  { value: "60min", label: "Single TF: 60min" },
-];
-const HORIZONS = [
-  { value: "scalping", label: "Scalping (1H/4H → 15M → 5M)" },
-  { value: "intraday", label: "Intraday (4H/1H → 30M/15M → 5M)" },
-  { value: "swing", label: "Swing (Daily/4H → 1H → 30M/15M)" },
-];
-const STRATEGIES = [
-  { value: "both", label: "SMC + ICT (combined)" },
-  { value: "smc", label: "SMC only" },
-  { value: "ict", label: "ICT only" },
-];
+const ACTION_LABEL = {
+  BUY_BIAS: "BUY",
+  SELL_BIAS: "SELL",
+  WAIT_FOR_CONFIRMATION: "WAIT FOR CONFIRMATION",
+  NO_TRADE: "NO TRADE",
+};
+const ACTION_BG = {
+  BUY_BIAS: "border-green-700/60 bg-green-950/30",
+  SELL_BIAS: "border-red-700/60 bg-red-950/30",
+  WAIT_FOR_CONFIRMATION: "border-yellow-700/50 bg-yellow-950/20",
+  NO_TRADE: "border-slate-700 bg-slate-900",
+};
+const DEFAULT_OPTS = { strategy: "both", trading_style: "intraday", timeframe_mode: "auto", timeframes: null, min_confidence: 55 };
+
+function Section({ title, children, defaultOpen = false }) {
+  return (
+    <details open={defaultOpen} className="group mt-3 rounded-lg border border-slate-800 bg-slate-950/40">
+      <summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium uppercase tracking-wide text-slate-400 hover:text-slate-200">
+        {title}
+      </summary>
+      <div className="px-3 pb-3">{children}</div>
+    </details>
+  );
+}
 
 const ACTION_COLOR = {
   BUY_BIAS: "text-green-400",
@@ -41,18 +51,17 @@ export default function PredictPage() {
   const autoAnalyzeConsumed = useRef(false);
   const [pairs, setPairs] = useState(["EURUSD"]);
   const [symbol, setSymbol] = useState(routeSymbol?.toUpperCase() || "EURUSD");
-  const [mode, setMode] = useState("mtf");
-  const [horizon, setHorizon] = useState("intraday");
-  const [balance, setBalance] = useState("1000");
-  const [riskPct, setRiskPct] = useState("1");
-  const [riskAmount, setRiskAmount] = useState("");
+  const [opts, setOpts] = useState(DEFAULT_OPTS);
+  const [singleTf, setSingleTf] = useState("");
+  const [showOptions, setShowOptions] = useState(false);
+  const [floor, setFloor] = useState(35);
+  const [balance, setBalance] = useState(() => localStorage.getItem("walletBalance") || "1000");
+  const [riskPct, setRiskPct] = useState(1);
+  const [walletSave, setWalletSave] = useState("idle");
   const [calc, setCalc] = useState(null);
-  const [calcBusy, setCalcBusy] = useState(false);
   const [pullLatest, setPullLatest] = useState(true);
-  const [strategy, setStrategy] = useState("both");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [calcError, setCalcError] = useState("");
   const [tradeError, setTradeError] = useState("");
   const [result, setResult] = useState(null);
   const [disclosureAccepted, setDisclosureAccepted] = useState(true);
@@ -70,9 +79,21 @@ export default function PredictPage() {
   useEffect(() => {
     api("/pairs")
       .then((d) => {
-        const list = d.pairs || ["EURUSD"];
+        const list = [...(d.pairs || ["EURUSD"])].sort();
         setPairs(list);
       })
+      .catch(() => {});
+    api("/my/trading-profile")
+      .then((p) => {
+        if (Number(p.balance) > 0) setBalance(String(p.balance));
+        if (Number(p.risk_pct) > 0) setRiskPct(Number(p.risk_pct));
+      })
+      .catch(() => {});
+    api("/my/preferences")
+      .then((p) => setOpts({ ...DEFAULT_OPTS, ...p.preferences }))
+      .catch(() => {});
+    api("/my/strictness?confidence=55")
+      .then((s) => s.floor && setFloor(s.floor))
       .catch(() => {});
     api("/me")
       .then((me) => {
@@ -94,9 +115,8 @@ export default function PredictPage() {
 
   const executeAnalyze = useCallback(async (overrides = {}) => {
     const sym = (overrides.symbol ?? symbol).toUpperCase();
-    const hz = overrides.horizon ?? horizon;
-    const md = overrides.mode ?? mode;
-    const strat = overrides.strategy ?? strategy;
+    const o = { ...opts, ...(overrides.opts || {}) };
+    const tf = overrides.interval ?? singleTf;
     const fetchLatest = overrides.fetch ?? pullLatest;
 
     if (!disclosureAccepted) {
@@ -105,18 +125,23 @@ export default function PredictPage() {
     }
     setLoading(true);
     setError("");
-    setCalcError("");
     setTradeError("");
     setResult(null);
     setCalc(null);
     setTradeEntryReview(null);
     try {
-      const body = { symbol: sym, horizon: hz, fetch: fetchLatest, strategy: strat };
-      if (md === "mtf") {
-        body.mtf = true;
-      } else {
-        body.interval = md;
+      const body = {
+        symbol: sym, horizon: o.trading_style, fetch: fetchLatest, strategy: o.strategy,
+        min_confidence: o.min_confidence, timeframe_mode: o.timeframe_mode,
+      };
+      if (Number(balance) > 0) body.balance = Number(balance);
+      if (Number(riskPct) > 0) body.risk_pct = Math.min(5, Number(riskPct));
+      if (tf) {
+        body.interval = tf;
         body.mtf = false;
+      } else {
+        body.mtf = true;
+        if (o.timeframe_mode === "custom" && o.timeframes) body.timeframes = o.timeframes;
       }
       const r = await api("/analyze", {
         method: "POST",
@@ -152,7 +177,7 @@ export default function PredictPage() {
       setLoading(false);
       setAutoRunNotice("");
     }
-  }, [symbol, horizon, mode, strategy, pullLatest, disclosureAccepted, navigate, setProfile]);
+  }, [symbol, opts, singleTf, pullLatest, disclosureAccepted, navigate, setProfile, balance, riskPct]);
 
   const runPendingAutoAnalyze = useCallback(async () => {
     const cfg = autoAnalyzePending.current;
@@ -163,17 +188,17 @@ export default function PredictPage() {
     autoAnalyzePending.current = null;
 
     const sym = cfg.symbol?.toUpperCase() || symbol;
-    const hz = cfg.horizon || "intraday";
-    const md = cfg.mode || "mtf";
-    const strat = cfg.strategy || "both";
+    const patch = {};
+    if (cfg.horizon) patch.trading_style = cfg.horizon;
+    if (cfg.strategy) patch.strategy = cfg.strategy;
+    const tf = cfg.mode && cfg.mode !== "mtf" ? cfg.mode : "";
 
     setSymbol(sym);
-    setHorizon(hz);
-    setMode(md);
-    setStrategy(strat);
+    setOpts((prev) => ({ ...prev, ...patch }));
+    setSingleTf(tf);
     setAutoRunNotice(`Running fresh analysis for ${sym}…`);
 
-    await executeAnalyze({ symbol: sym, horizon: hz, mode: md, strategy: strat });
+    await executeAnalyze({ symbol: sym, opts: patch, interval: tf });
   }, [profileLoaded, disclosureAccepted, symbol, executeAnalyze]);
 
   useEffect(() => {
@@ -189,6 +214,15 @@ export default function PredictPage() {
 
   async function run() {
     await executeAnalyze({});
+  }
+
+  async function savePreferences() {
+    try {
+      await api("/my/preferences", { method: "PUT", body: JSON.stringify(opts) });
+      setAutoRunNotice("Saved as your default (web and Telegram).");
+    } catch (err) {
+      setError(err.message);
+    }
   }
 
   async function submitTradeEntry(reviewId, feedback) {
@@ -209,38 +243,24 @@ export default function PredictPage() {
     }
   }
 
-  async function recalc() {
-    const decision = result?.decision;
-    if (!decision?.entry) {
-      setCalcError("Entry price is missing — run Analyze again.");
-      return;
-    }
-    const stopLoss = decision.invalidation_price ?? decision.stop_loss;
-    const takeProfit = decision.target_liquidity ?? decision.take_profit;
-    if (stopLoss == null || takeProfit == null) {
-      setCalcError("Stop loss and take profit are required to calculate lot size.");
-      return;
-    }
-    setCalcBusy(true);
-    setCalcError("");
+  function changeBalance(value) {
+    setBalance(value);
+    setWalletSave("idle");
+    if (Number(value) > 0) localStorage.setItem("walletBalance", value);
+  }
+
+  async function saveWallet() {
+    const value = Number(balance);
+    if (!(value > 0)) return;
+    setWalletSave("saving");
     try {
-      const body = {
-        symbol: result.symbol || symbol,
-        entry: decision.entry,
-        stop_loss: stopLoss,
-        take_profit: takeProfit,
-        balance: Number(balance) || 1000,
-        risk_pct: Number(riskPct) || 1,
-      };
-      if (riskAmount !== "" && Number(riskAmount) > 0) body.risk_amount = Number(riskAmount);
-      const r = await api("/calculator", { method: "POST", body: JSON.stringify(body) });
-      setCalc(r);
-    } catch (err) {
-      setCalcError(err.message || "Calculator request failed.");
-    } finally {
-      setCalcBusy(false);
+      await api("/my/trading-profile", { method: "PUT", body: JSON.stringify({ balance: value }) });
+      setWalletSave("saved");
+    } catch {
+      setWalletSave("idle");
     }
   }
+
 
   const d = result?.decision;
   const pred = result?.prediction;
@@ -260,319 +280,285 @@ export default function PredictPage() {
           </div>
         </div>
       )}
-      <div className="mx-auto max-w-4xl px-4 py-6">
-        <div className="mb-4 flex items-center justify-between">
-          <h1 className="text-lg font-semibold">Run prediction — {symbol}</h1>
-          <Link to="/" className="text-sm text-sky-400 hover:underline">
-            ← All pairs
-          </Link>
+      <div className="mx-auto max-w-5xl px-4 py-6">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h1 className="text-lg font-semibold">Analyze</h1>
+            <select
+              value={symbol}
+              onChange={(e) => {
+                setSymbol(e.target.value);
+                navigate(`/predict/${e.target.value}`);
+              }}
+              className="rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-sm font-semibold"
+            >
+              {pairs.map((p) => (
+                <option key={p} value={p}>{p}</option>
+              ))}
+            </select>
+          </div>
+          <Link to="/" className="text-sm text-sky-400 hover:underline">← All pairs</Link>
         </div>
-        <div className="mb-4 flex flex-wrap items-center gap-2">
-          <select
-            value={symbol}
-            onChange={(e) => {
-              setSymbol(e.target.value);
-              navigate(`/predict/${e.target.value}`);
-            }}
-            className="rounded border border-slate-600 bg-slate-900 px-2 py-1 text-sm"
-          >
-            {pairs.map((p) => (
-              <option key={p} value={p}>{p}</option>
-            ))}
-          </select>
-          <select value={mode} onChange={(e) => setMode(e.target.value)} className="rounded border border-slate-600 bg-slate-900 px-2 py-1 text-sm">
-            {MODES.map((m) => (
-              <option key={m.value} value={m.value}>{m.label}</option>
-            ))}
-          </select>
-          <select value={horizon} onChange={(e) => setHorizon(e.target.value)} className="rounded border border-slate-600 bg-slate-900 px-2 py-1 text-sm">
-            {HORIZONS.map((h) => (
-              <option key={h.value} value={h.value}>{h.label}</option>
-            ))}
-          </select>
-          <select
-            value={strategy}
-            onChange={(e) => setStrategy(e.target.value)}
-            className="rounded border border-slate-600 bg-slate-900 px-2 py-1 text-sm"
-          >
-            {STRATEGIES.map((s) => (
-              <option key={s.value} value={s.value}>{s.label}</option>
-            ))}
-          </select>
-          <label className="flex items-center gap-1 text-sm text-slate-400">
-            <input type="checkbox" checked={pullLatest} onChange={(e) => setPullLatest(e.target.checked)} />
-            Pull latest data
-          </label>
-          <button onClick={run} disabled={loading} className="rounded bg-sky-600 px-3 py-1.5 text-sm text-white disabled:opacity-50">
-            {loading ? "Working…" : "Analyze"}
-          </button>
+
+        <div className="mb-4 rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="rounded-md bg-slate-800 px-2 py-1 text-slate-200">
+              {{ both: "SMC + ICT", smc: "SMC only", ict: "ICT only" }[opts.strategy]}
+            </span>
+            <span className="rounded-md bg-slate-800 px-2 py-1 text-slate-200">
+              {{ scalping: "Scalp", intraday: "Intraday", swing: "Daily / swing" }[opts.trading_style] || opts.trading_style}
+            </span>
+            <span className="rounded-md bg-slate-800 px-2 py-1 text-slate-200">
+              {singleTf ? `Single ${singleTf}` : opts.timeframe_mode === "custom" && opts.timeframes
+                ? Object.values(opts.timeframes).join(" → ")
+                : "Auto top-down"}
+            </span>
+            <span className="rounded-md bg-slate-800 px-2 py-1 text-slate-200">Min confidence {opts.min_confidence}%</span>
+            <button type="button" onClick={() => setShowOptions((v) => !v)} className="text-sky-400 hover:underline">
+              {showOptions ? "Hide options" : "Change"}
+            </button>
+            <div className="ml-auto flex items-center gap-3">
+              <label className="flex items-center gap-1 text-slate-400" title="Download the newest candles before analyzing">
+                <input type="checkbox" checked={pullLatest} onChange={(e) => setPullLatest(e.target.checked)} />
+                Latest data
+              </label>
+              <button
+                onClick={run}
+                disabled={loading}
+                className="rounded-lg bg-sky-600 px-5 py-2 font-semibold text-white shadow hover:bg-sky-500 disabled:opacity-50"
+              >
+                {loading ? "Analyzing…" : "Analyze"}
+              </button>
+            </div>
+          </div>
+          {showOptions && (
+            <div className="mt-4 border-t border-slate-800 pt-4">
+              <AnalysisOptions value={opts} onChange={setOpts} floor={floor} />
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <label className="text-xs text-slate-400">
+                  Or one timeframe only:{" "}
+                  <select
+                    value={singleTf}
+                    onChange={(e) => setSingleTf(e.target.value)}
+                    className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-sm"
+                  >
+                    <option value="">Off (top-down)</option>
+                    {["5min", "15min", "30min", "60min"].map((t) => (
+                      <option key={t} value={t}>{t}</option>
+                    ))}
+                  </select>
+                </label>
+                <button type="button" onClick={savePreferences} className="ml-auto rounded-md border border-sky-700 px-3 py-1.5 text-sm text-sky-300 hover:bg-sky-900/30">
+                  Save as my default
+                </button>
+              </div>
+            </div>
+          )}
         </div>
-        {error && <p className="mb-3 text-sm text-red-400">{error}</p>}
+
+        {error && <p className="mb-3 rounded-md border border-red-900/60 bg-red-950/30 px-3 py-2 text-sm text-red-300">{error}</p>}
         {autoRunNotice && <p className="mb-3 text-sm text-sky-300">{autoRunNotice}</p>}
-        {result?.quota && <p className="mb-3 text-sm text-slate-400">{result.quota}</p>}
+        {loading && (
+          <div className="mb-4 animate-pulse rounded-xl border border-slate-800 bg-slate-900/50 p-6 text-sm text-slate-400">
+            Reading {symbol} across timeframes, checking spread, news and risk…
+          </div>
+        )}
         {d && (
-          <div className="mb-4 rounded-lg border border-slate-700 bg-slate-900 p-4">
-            <p className="text-lg">
-              {result.symbol} →{" "}
-              <strong className={ACTION_COLOR[d.action] || "text-slate-200"}>
-                {d.action}
-              </strong>{" "}
-              ({(d.confidence * 100).toFixed(0)}%)
-            </p>
-            <p className="text-xs text-slate-500">
-              Trading style: {horizon}
+          <div className={`mb-4 rounded-xl border p-4 ${ACTION_BG[d.action] || "border-slate-700 bg-slate-900"}`}>
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <p className="text-xl">
+                {result.symbol}{" "}
+                <strong className={ACTION_COLOR[d.action] || "text-slate-200"}>
+                  {ACTION_LABEL[d.action] || d.action}
+                </strong>
+              </p>
+              <div className="text-right">
+                <div className="text-2xl font-bold text-slate-100">{(d.confidence * 100).toFixed(0)}%</div>
+                <div className="text-[11px] uppercase text-slate-500">confidence</div>
+              </div>
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              {{ scalping: "Scalp", intraday: "Intraday", swing: "Daily / swing" }[result.trading_style || opts.trading_style] || opts.trading_style}
               {pred?.score != null && ` · Score ${pred.score}/100`}
               {pred?.higherTimeframeBias && ` · HTF ${pred.higherTimeframeBias}`}
-              {pred?.mtfAlignment != null && ` · MTF ${(pred.mtfAlignment * 100).toFixed(0)}%`}
+              {mtfCtx?.timeframes_used?.length > 0 && ` · ${mtfCtx.timeframes_used.join(" → ")}`}
+              {d.strictness?.level && ` · ${d.strictness.level.replace("_", " ")} rules`}
             </p>
-            {mtfCtx?.timeframes_used?.length > 0 && (
-              <p className="text-xs text-slate-500">Timeframes: {mtfCtx.timeframes_used.join(" → ")}</p>
-            )}
-            {(pred?.setup || result?.signal_v2?.setup)?.found && (
-              <div className="mt-3 rounded border border-slate-700 bg-slate-950/50 p-3 text-sm">
-                <div className="text-xs uppercase tracking-wide text-slate-500">Named setup</div>
-                <p className="mt-1 text-slate-200">
-                  {(pred?.setup || result?.signal_v2?.setup)?.name}{" "}
-                  <span className="text-slate-400">
-                    ({(pred?.setup || result?.signal_v2?.setup)?.direction})
-                  </span>
-                </p>
-                <p className="text-xs text-slate-500">
-                  quality {Number((pred?.setup || result?.signal_v2?.setup)?.quality_score || 0).toFixed(2)}
-                  {" · "}
-                  shape {Number((pred?.setup || result?.signal_v2?.setup)?.shape_similarity || 0).toFixed(2)}
-                </p>
-              </div>
-            )}
-            {(pred?.confidenceBreakdown || result?.signal_v2?.confidence) && (
-              <div className="mt-3 rounded border border-slate-700 bg-slate-950/50 p-3 text-sm">
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="text-xs uppercase tracking-wide text-slate-500">Confidence breakdown</span>
-                  <span className="font-semibold text-sky-300">
-                    {(pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.score}/100{" "}
-                    <span className="text-xs uppercase text-slate-400">
-                      {(pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.tier}
-                    </span>
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 gap-1 text-xs text-slate-400 sm:grid-cols-4">
-                  {Object.entries(
-                    (pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.breakdown || {}
-                  ).map(([k, v]) => (
-                    <div key={k}>{k}: {(Number(v) * 100).toFixed(0)}%</div>
-                  ))}
-                </div>
-                <p className="mt-2 text-xs text-slate-500">
-                  sample n={(pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.sample_size ?? 0}
-                  {(pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.history_note
-                    ? ` · ${(pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.history_note}`
-                    : ""}
-                </p>
-              </div>
-            )}
-            {(pred?.plan || result?.signal_v2?.plan) && (
-              <div className="mt-3 rounded border border-slate-700 bg-slate-950/50 p-3 text-xs text-slate-400">
-                Plan: lot {(pred?.plan || result?.signal_v2?.plan)?.lot_size}
-                {" · "}SL {(pred?.plan || result?.signal_v2?.plan)?.sl_pips} pips
-                {" · "}TP1 {(pred?.plan || result?.signal_v2?.plan)?.tp1_pips}
-                {" / "}TP2 {(pred?.plan || result?.signal_v2?.plan)?.tp2_pips}
-                {" · "}RR {(pred?.plan || result?.signal_v2?.plan)?.rr}
-                {" · "}risk {(pred?.plan || result?.signal_v2?.plan)?.risk_pct}%
-              </div>
-            )}
-            {(pred?.news || result?.signal_v2?.news)?.items?.length > 0 && (
-              <div className="mt-3 rounded border border-amber-900/40 bg-amber-950/20 p-3 text-sm">
-                <div className="text-xs uppercase tracking-wide text-amber-400">
-                  News ({(pred?.news || result?.signal_v2?.news)?.risk})
-                </div>
-                <ul className="mt-1 list-inside list-disc text-xs text-amber-200/80">
-                  {(pred?.news || result?.signal_v2?.news).items.slice(0, 5).map((n, i) => (
-                    <li key={i}>{n.title || n.event || JSON.stringify(n)}</li>
-                  ))}
+            {d.relaxed_rules?.length > 0 && (
+              <div className="mt-2 rounded-md border border-orange-800/60 bg-orange-950/30 p-2 text-xs text-orange-200">
+                <strong>Higher-risk signal.</strong> Your confidence setting allowed these rules to be relaxed:
+                <ul className="mt-1 list-inside list-disc">
+                  {d.relaxed_rules.map((r, i) => <li key={i}>{r}</li>)}
                 </ul>
               </div>
             )}
-            {pred?.entryPlan && (
-              <p className="mt-1 text-xs text-slate-400">
-                Invalidation: {pred.entryPlan.invalidationPrice ?? "—"} · Target: {pred.entryPlan.targetLiquidityPrice ?? "—"}
-              </p>
-            )}
-            {pred?.invalidReasons?.length > 0 && (
-              <ul className="mt-2 list-inside list-disc text-xs text-amber-400/90">
-                {pred.invalidReasons.slice(0, 4).map((r, i) => (
-                  <li key={i}>{r}</li>
-                ))}
-              </ul>
-            )}
-            {d.entry != null && (
+            {result?.quota && <p className="mt-1 text-xs text-slate-500">{result.quota}</p>}
+
+            {d.entry != null && isTradeAction(d.action) && (
               <div className="mt-3 grid grid-cols-3 gap-2">
-                <div className="rounded border border-slate-700 bg-slate-950 p-3 text-center">
+                <div className="rounded-lg border border-slate-700 bg-slate-950 p-3 text-center">
                   <div className="text-xs uppercase tracking-wide text-slate-500">Entry</div>
                   <div className="mt-1 text-base font-semibold text-slate-100">{d.entry}</div>
                 </div>
-                <div className="rounded border border-red-900/60 bg-red-950/30 p-3 text-center">
-                  <div className="text-xs uppercase tracking-wide text-red-400">Stop Loss</div>
-                  <div className="mt-1 text-base font-semibold text-red-300">
-                    {d.invalidation_price ?? d.stop_loss}
-                  </div>
-                  {d.sl_pips != null && (
-                    <div className="text-xs text-red-400/80">{d.sl_pips} pips · {d.sl_pct}%</div>
-                  )}
+                <div className="rounded-lg border border-red-900/60 bg-red-950/30 p-3 text-center">
+                  <div className="text-xs uppercase tracking-wide text-red-400">Stop loss</div>
+                  <div className="mt-1 text-base font-semibold text-red-300">{d.invalidation_price ?? d.stop_loss}</div>
+                  {d.sl_pips != null && <div className="text-xs text-red-400/80">{d.sl_pips} pips</div>}
                 </div>
-                <div className="rounded border border-green-900/60 bg-green-950/30 p-3 text-center">
-                  <div className="text-xs uppercase tracking-wide text-green-400">Take Profit</div>
-                  <div className="mt-1 text-base font-semibold text-green-300">
-                    {d.target_liquidity ?? d.take_profit}
-                  </div>
-                  {d.tp_pips != null && (
-                    <div className="text-xs text-green-400/80">{d.tp_pips} pips · {d.tp_pct}%</div>
-                  )}
+                <div className="rounded-lg border border-green-900/60 bg-green-950/30 p-3 text-center">
+                  <div className="text-xs uppercase tracking-wide text-green-400">Take profit</div>
+                  <div className="mt-1 text-base font-semibold text-green-300">{d.target_liquidity ?? d.take_profit}</div>
+                  {d.tp_pips != null && <div className="text-xs text-green-400/80">{d.tp_pips} pips</div>}
                 </div>
               </div>
             )}
-            {d.risk_reward != null && (
+            {d.risk_reward != null && isTradeAction(d.action) && (
               <p className="mt-2 text-center text-sm text-slate-400">
                 Risk/Reward <span className="font-semibold text-slate-200">1 : {d.risk_reward}</span>
-                {d.stop_basis === "percent_cap" && " · stop capped at the configured max distance"}
               </p>
             )}
-            {tradeError && <p className="mt-2 text-sm text-red-400">{tradeError}</p>}
-            {tradeEntryReview && (
-              <TradeEntryFeedback
-                review={tradeEntryReview}
-                busy={tradeEntryBusy}
-                onSubmit={submitTradeEntry}
-              />
-            )}
-            {result?.candle_snapshot?.length > 0 && (
-              <div className="mt-3 rounded border border-slate-700 bg-slate-950/60 p-3">
-                <div className="mb-1 text-xs uppercase tracking-wide text-slate-500">
-                  {result.interval} chart — last {result.candle_snapshot.length} candles with your levels
-                </div>
-                <MarketChart
-                  pair={result.symbol}
-                  candles={result.candle_snapshot}
-                  height={320}
-                  lines={[
-                    d.entry > 0 && { price: d.entry, color: "#38bdf8", title: "Entry" },
-                    (d.invalidation_price ?? d.stop_loss) > 0 && {
-                      price: d.invalidation_price ?? d.stop_loss, color: "#ef4444", title: "Stop",
-                    },
-                    (d.target_liquidity ?? d.take_profit) > 0 && {
-                      price: d.target_liquidity ?? d.take_profit, color: "#22c55e", title: "Target",
-                    },
-                    mtfCtx?.liquidity_draw?.level > 0 && {
-                      price: mtfCtx.liquidity_draw.level, color: "#a855f7", title: "1H liquidity draw",
-                    },
-                  ].filter(Boolean)}
-                />
+            {!isTradeAction(d.action) && !result.waiting_for && pred?.invalidReasons?.length > 0 && (
+              <div className="mt-3 text-sm">
+                <div className="text-xs uppercase tracking-wide text-slate-500">Why no trade</div>
+                <ul className="mt-1 list-inside list-disc text-amber-300/90">
+                  {pred.invalidReasons.slice(0, 5).map((r, i) => <li key={i}>{r}</li>)}
+                </ul>
               </div>
             )}
-            {mtfCtx && (
-              <div className="mt-3 rounded border border-sky-900/50 bg-sky-950/20 p-3 text-sm">
-                <div className="mb-1 text-xs uppercase tracking-wide text-sky-400">
-                  Multi-timeframe: {mtfCtx.timeframes?.bias} bias → {mtfCtx.timeframes?.liquidity} liquidity → {mtfCtx.timeframes?.entry} entry
+          </div>
+        )}
+
+        {d && result?.chart && (
+          <div className="mb-4">
+            <AnalysisChart chart={result.chart} height={460} title={`${result.symbol} · ${result.chart.interval} · analysis`} />
+          </div>
+        )}
+
+        {d && (
+          <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-4">
+            {tradeError && <p className="mb-2 text-sm text-red-400">{tradeError}</p>}
+            {tradeEntryReview && (
+              <TradeEntryFeedback review={tradeEntryReview} busy={tradeEntryBusy} onSubmit={submitTradeEntry} />
+            )}
+            {(() => {
+              const plan = result.waiting_for?.limit_plan;
+              const usePlan = !isTradeAction(d.action) && plan?.acceptable;
+              const entry = usePlan ? plan.entry : d.entry;
+              if (entry == null) return null;
+              const sl = usePlan ? plan.stop_loss : d.stop_loss ?? d.invalidation_price;
+              const tp = usePlan ? plan.take_profit : d.take_profit ?? d.target_liquidity;
+              const pip = pipSizeFor(result.symbol || symbol);
+              const action = String(d.action || "");
+              const dir = String(usePlan ? result.waiting_for.direction : d.direction || "").toLowerCase();
+              const side = action.includes("SELL") || dir === "sell" || dir === "bearish" ? "SELL" : "BUY";
+              return (
+                <>
+                  {usePlan && (
+                    <p className="mb-2 text-xs text-yellow-300">
+                      Sizing below uses the pending {plan.order} plan from the chart.
+                    </p>
+                  )}
+                  <RiskPlanner
+                    symbol={result.symbol || symbol}
+                    entry={Number(entry)}
+                    side={side}
+                    aiSlPips={sl != null ? Math.abs(Number(entry) - Number(sl)) / pip : 0}
+                    aiTpPips={tp != null ? Math.abs(Number(tp) - Number(entry)) / pip : 0}
+                    pipValuePerLot={calc?.pip_value_per_lot_usd}
+                    approximatePipValue={Boolean(calc?.approximate)}
+                    spreadPips={result.live_spread_pips ?? result.validation?.spread_pips ?? null}
+                    balance={balance}
+                    onBalanceChange={changeBalance}
+                    initialRiskPct={Number(riskPct) || 1}
+                    onSaveBalance={saveWallet}
+                    saveState={walletSave}
+                  />
+                </>
+              );
+            })()}
+
+            <Section title="Why — the analysis" defaultOpen>
+              <ul className="space-y-1 text-sm text-slate-300">
+                {d.reasoning?.map((r, i) => <li key={i}>• {r}</li>)}
+              </ul>
+              {pred?.invalidReasons?.length > 0 && (
+                <ul className="mt-2 list-inside list-disc text-xs text-amber-300/90">
+                  {pred.invalidReasons.slice(0, 6).map((r, i) => <li key={i}>{r}</li>)}
+                </ul>
+              )}
+            </Section>
+
+            {Object.keys(scores).length > 0 && (
+              <Section title="Score breakdown">
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {Object.entries(scores).map(([k, v]) => (
+                    <div key={k} className="text-xs">
+                      <div className="mb-1 flex justify-between text-slate-400">
+                        <span>{k.replace(/_/g, " ")}</span>
+                        <span>{Math.round(v)}</span>
+                      </div>
+                      <div className="h-1.5 rounded bg-slate-800">
+                        <div className="h-1.5 rounded bg-sky-600" style={{ width: `${Math.min(100, v)}%` }} />
+                      </div>
+                    </div>
+                  ))}
                 </div>
-                {mtfCtx.h4_bias && (
-                  <p className="text-slate-300">{mtfCtx.h4_bias.reason}</p>
+                {(pred?.confidenceBreakdown || result?.signal_v2?.confidence) && (
+                  <p className="mt-2 text-xs text-slate-500">
+                    Calibrated confidence {(pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.score}/100
+                    {" · "}history n={(pred?.confidenceBreakdown || result?.signal_v2?.confidence)?.sample_size ?? 0}
+                  </p>
                 )}
+              </Section>
+            )}
+
+            {mtfCtx && (
+              <Section title="Top-down timeframes">
+                {mtfCtx.h4_bias && <p className="text-sm text-slate-300">{mtfCtx.h4_bias.reason}</p>}
                 {mtfCtx.h1_liquidity && (
-                  <p className="text-slate-400">
-                    1H external liquidity: {mtfCtx.h1_liquidity.above?.length ?? 0} unswept pool(s) above · {mtfCtx.h1_liquidity.below?.length ?? 0} below
+                  <p className="text-sm text-slate-400">
+                    External liquidity: {mtfCtx.h1_liquidity.above?.length ?? 0} unswept pool(s) above ·{" "}
+                    {mtfCtx.h1_liquidity.below?.length ?? 0} below
                   </p>
                 )}
                 {mtfCtx.liquidity_draw && (
-                  <p className="text-sky-300">
+                  <p className="text-sm text-sky-300">
                     Draw on liquidity: {mtfCtx.liquidity_draw.level} ({mtfCtx.liquidity_draw.pips_away} pips away)
                   </p>
                 )}
-                {mtfCtx.notes?.map((n, i) => (
-                  <p key={i} className="text-xs text-amber-300/70">{n}</p>
-                ))}
-              </div>
+                {mtfCtx.notes?.map((n, i) => <p key={i} className="text-xs text-amber-300/70">{n}</p>)}
+              </Section>
             )}
-            {d.entry != null && (
-              <div className="mt-3 rounded border border-slate-700 bg-slate-950 p-3">
-                <div className="mb-2 flex flex-wrap items-end gap-3">
-                  <span className="text-xs uppercase tracking-wide text-slate-500">Position calculator</span>
-                  <label className="text-xs text-slate-400">
-                    Balance $
-                    <input value={balance} onChange={(e) => setBalance(e.target.value)} type="number" min="1"
-                      className="ml-1 w-24 rounded border border-slate-600 bg-slate-900 px-2 py-1 text-sm" />
-                  </label>
-                  <label className="text-xs text-slate-400">
-                    Risk %
-                    <input value={riskPct} onChange={(e) => setRiskPct(e.target.value)} type="number" step="0.1" min="0.1" max="10"
-                      className="ml-1 w-16 rounded border border-slate-600 bg-slate-900 px-2 py-1 text-sm" />
-                  </label>
-                  <label className="text-xs text-slate-400">
-                    or Risk $
-                    <input value={riskAmount} onChange={(e) => setRiskAmount(e.target.value)} type="number" step="1" min="0" placeholder="—"
-                      className="ml-1 w-20 rounded border border-slate-600 bg-slate-900 px-2 py-1 text-sm" />
-                  </label>
-                  <button onClick={recalc} disabled={calcBusy}
-                    className="rounded bg-slate-700 px-2 py-1 text-xs text-white disabled:opacity-50">
-                    {calcBusy ? "…" : "Recalculate"}
-                  </button>
-                </div>
-                {calc ? (
-                  <div className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4">
-                    <div>
-                      <div className="text-xs text-slate-500">Lot size</div>
-                      <div className="font-semibold text-slate-100">{calc.lot_size}</div>
-                    </div>
-                    <div>
-                      <div className="text-xs text-slate-500">Risk</div>
-                      <div className="font-semibold text-red-300">${calc.risk_amount}</div>
-                    </div>
-                    <div>
-                      <div className="text-xs text-slate-500">Reward</div>
-                      <div className="font-semibold text-green-300">${calc.reward_amount}</div>
-                    </div>
-                    <div>
-                      <div className="text-xs text-slate-500">Pip value / lot</div>
-                      <div className="font-semibold text-slate-100">
-                        ${calc.pip_value_per_lot_usd}{calc.approximate ? " (approx.)" : ""}
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <p className="text-xs text-slate-500">Press Recalculate to size this trade for your account.</p>
+
+            {(pred?.setup || result?.signal_v2?.setup)?.found && (
+              <Section title="Named setup">
+                <p className="text-sm text-slate-200">
+                  {(pred?.setup || result?.signal_v2?.setup)?.name}{" "}
+                  <span className="text-slate-400">({(pred?.setup || result?.signal_v2?.setup)?.direction})</span>
+                </p>
+              </Section>
+            )}
+
+            {((pred?.news || result?.signal_v2?.news)?.items?.length > 0 || result?.signal_v2?.fundamentals_status) && (
+              <Section title={`News & fundamentals${(pred?.news || result?.signal_v2?.news)?.risk ? ` (${(pred?.news || result?.signal_v2?.news)?.risk})` : ""}`}>
+                {result?.signal_v2?.fundamentals_status && (
+                  <p className="text-xs text-slate-400">Fundamentals: {String(result.signal_v2.fundamentals_status)}</p>
                 )}
-                {calc?.warning && (
-                  <p className="mt-2 text-xs text-amber-300">⚠ {calc.warning}</p>
-                )}
-                {calcError && <p className="mt-2 text-xs text-red-400">{calcError}</p>}
-              </div>
+                <ul className="mt-1 list-inside list-disc text-xs text-amber-200/80">
+                  {((pred?.news || result?.signal_v2?.news)?.items || []).slice(0, 6).map((n, i) => (
+                    <li key={i}>{n?.title || n?.event || "Event"}</li>
+                  ))}
+                </ul>
+              </Section>
             )}
-            {Object.keys(scores).length > 0 && (
-              <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                {Object.entries(scores).map(([k, v]) => (
-                  <div key={k} className="text-xs">
-                    <div className="mb-1 flex justify-between text-slate-400">
-                      <span>{k.replace(/_/g, " ")}</span>
-                      <span>{v}</span>
-                    </div>
-                    <div className="h-1.5 rounded bg-slate-800">
-                      <div className="h-1.5 rounded bg-sky-600" style={{ width: `${v}%` }} />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-            <ul className="mt-3 space-y-1 text-sm text-slate-400">
-              {d.reasoning?.map((r, i) => (
-                <li key={i}>• {r}</li>
-              ))}
-            </ul>
-            <p className="mt-3 text-xs text-amber-200/80">{d.disclaimer || disclaimer}</p>
+            <p className="mt-3 text-xs text-amber-200/70">{d.disclaimer || disclaimer}</p>
           </div>
         )}
-        <p className="text-sm text-slate-500">
+        <p className="mt-4 text-sm text-slate-500">
           Results are tracked in{" "}
           <Link to="/history" className="text-sky-400 hover:underline">History</Link>
           {" · "}
-          <Link to="/feedback" className="text-sky-400 hover:underline">My account</Link>
+          <Link to="/performance" className="text-sky-400 hover:underline">Performance</Link>
         </p>
       </div>
     </ApprovedRoute>

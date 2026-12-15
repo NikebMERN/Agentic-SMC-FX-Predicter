@@ -119,6 +119,7 @@ def topdown_analyze(
     fetch: bool,
     trading_style: str = "intraday",
     progress=None,
+    ladder: dict | None = None,
 ) -> dict:
     """Run full top-down stack for a trading style.
 
@@ -126,7 +127,13 @@ def topdown_analyze(
     metadata for the prediction response schema.
     """
     style = normalize_trading_style(trading_style)
-    ladder = ladder_for(style)
+    custom = ladder is not None
+    ladder = ladder or ladder_for(style)
+    ladder_tfs = []
+    for layer in ("parent", "structure", "setup", "execution"):
+        for tf in ladder.get(layer, []):
+            if tf not in ladder_tfs:
+                ladder_tfs.append(tf)
     notes: list[str] = []
 
     from services.threshold_service import resolve_thresholds
@@ -140,7 +147,7 @@ def topdown_analyze(
     frames: dict[str, pd.DataFrame | None] = {}
     source = "cache"
 
-    for tf in all_timeframes(style):
+    for tf in ladder_tfs:
         df, src = _load(symbol, tf, fetch)
         if df is not None and src:
             source = src
@@ -157,7 +164,8 @@ def topdown_analyze(
             notes.append("Daily resampled from 4H")
 
     # Entry frame selection
-    entry_tf = primary_entry_tf(style)
+    entry_tf = ladder["setup"][0]
+    wanted_entry_tf = entry_tf
     df_entry = frames.get(entry_tf)
     if df_entry is None:
         for fallback in ladder["setup"] + ladder.get("execution", []) + list(ladder.get("structure", [])) + ["15min", "30min", "60min"]:
@@ -167,7 +175,7 @@ def topdown_analyze(
             if frames.get(fallback) is not None:
                 entry_tf = fallback
                 df_entry = frames[fallback]
-                notes.append(f"Setup frame {primary_entry_tf(style)} unavailable — using {entry_tf}")
+                notes.append(f"Setup frame {wanted_entry_tf} unavailable — using {entry_tf}")
                 break
     if df_entry is None:
         raise DataUnavailableError(f"No entry-frame data for {symbol} ({style})")
@@ -287,7 +295,8 @@ def topdown_analyze(
 
     context = {
         "trading_style": style,
-        "timeframes_used": timeframe_labels(style),
+        "timeframes_used": [TF_LABELS.get(tf, tf) for tf in ladder_tfs],
+        "custom_breakdown": custom,
         "timeframes": {
             "parent": ladder["parent"],
             "structure": ladder.get("structure", []),

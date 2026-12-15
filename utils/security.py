@@ -176,10 +176,10 @@ def approved_user_required(f):
             return jsonify({"error": "User not found"}), 404
         status = getattr(user, "status", "active" if user.is_active else "pending")
         if status == "pending":
-            return jsonify({
-                "error": "Account pending admin approval.",
-                "status": "pending",
-            }), 403
+            # No admin approval step any more: activate legacy pending accounts.
+            from services.user_access import activate_pending_user
+            user = activate_pending_user(user.id) or user
+            status = "active"
         if status == "banned" or not user.is_active:
             return jsonify({"error": "Account suspended.", "status": "banned"}), 403
 

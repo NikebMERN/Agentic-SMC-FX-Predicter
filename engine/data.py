@@ -116,6 +116,13 @@ def _record_provider(provider: str, ok: bool, detail: str) -> None:
         state["healthy"] = ok
         state["last_detail"] = detail
         state["last_checked_at"] = pd.Timestamp.utcnow().isoformat()
+        consecutive = state["consecutive_failures"]
+    if not ok:
+        try:
+            from services.ops_alerts import feed_failure
+            feed_failure(provider, consecutive, detail)
+        except Exception as exc:
+            log.debug("feed alert skipped: %s", exc)
 
 
 def _validate_provider_frame(df: pd.DataFrame, interval: str) -> list[str]:

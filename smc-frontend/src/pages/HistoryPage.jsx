@@ -111,7 +111,7 @@ export default function HistoryPage() {
         <div>
           <h1 className="text-lg font-semibold">Prediction history</h1>
           <p className="mt-1 text-sm text-slate-400">
-            Last 24 hours · 60min timeframe · tap a row to see price chart with entry, target, and outcome.
+            Tap a signal to see its chart: the analysis zones, entry/stop/target and what price did afterwards.
           </p>
         </div>
         <Link to="/predict" className="rounded-md bg-sky-600 px-3 py-1.5 text-sm text-white hover:bg-sky-500">
@@ -224,17 +224,8 @@ export default function HistoryPage() {
                       <span>Target: {r.target_price?.toFixed?.(5) ?? "—"}</span>
                       <span>Market: {r.actual_direction ?? "—"} {r.market_outcome ? `(${r.market_outcome})` : ""}</span>
                     </div>
-                    {chartLoading === r.id && <p className="py-4 text-sm text-slate-500">Loading 60min chart…</p>}
-                    {chart && (
-                      <PredictionHistoryChart
-                        candles={chart.candles}
-                        entry={chart.entry_price}
-                        target={chart.target_price}
-                        invalidation={chart.invalidation_price}
-                        actual={chart.actual_price}
-                        predictedAt={chart.predicted_at}
-                      />
-                    )}
+                    {chartLoading === r.id && <p className="py-4 text-sm text-slate-500">Loading chart…</p>}
+                    {chart && <PredictionHistoryChart data={chart} />}
                     <TradeEntryFeedback
                       review={r}
                       busy={busyFeedbackId === r.id}

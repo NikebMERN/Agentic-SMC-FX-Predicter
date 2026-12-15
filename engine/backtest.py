@@ -59,7 +59,14 @@ def run_backtest(
     if thresholds is None:
         thresholds = resolve_thresholds_model(symbol, interval, trading_style)
 
-    spread_pips = profile.spread_pips_default if spread_pips is None else spread_pips
+    spread_source = "given"
+    if spread_pips is None:
+        from services.market_pricing import recorded_spread_pips
+        recorded = recorded_spread_pips(symbol)
+        if recorded:
+            spread_pips, spread_source = recorded["median"], f"recorded_live_median_{recorded['samples']}"
+        else:
+            spread_pips, spread_source = profile.spread_pips_default, "profile_default"
     slippage_pips = profile.slippage_pips_default if slippage_pips is None else slippage_pips
     commission_per_lot = (
         profile.commission_per_lot if commission_per_lot is None else commission_per_lot
@@ -262,6 +269,13 @@ def run_backtest(
             "lots": lots,
             "pnl": round(pnl, 2),
             "setup_name": setup_name or "unattributed",
+            "confidence": round(float(decision.get("confidence") or 0), 4),
+            "entry_bar": end,
+            "side": side,
+            "fill": fill,
+            "sl_dist": abs(fill - sl),
+            "tp_dist": abs(tp - fill),
+            "time": str(ts),
         })
 
     wins = sum(1 for t in trades if t["outcome"] == "win")
@@ -304,10 +318,14 @@ def run_backtest(
         "starting_balance": balance,
         "costs": {
             "spread_pips": spread_pips,
+            "spread_source": spread_source,
             "slippage_pips": slippage_pips,
             "commission_per_lot": commission_per_lot,
         },
         "trade_log": trades[:50],
+        "evaluation": __import__("engine.evaluation", fromlist=["evaluate"]).evaluate(
+            df, trades, cost=cost, max_hold_bars=max_hold_bars,
+        ),
         "setup_report": __import__(
             "core.backtest_report", fromlist=["summarize_by_setup"]
         ).summarize_by_setup(trades),

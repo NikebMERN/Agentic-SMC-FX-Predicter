@@ -29,7 +29,8 @@ def can_use_predictions(user: User | None) -> tuple[bool, str]:
         return False, "User not found"
     status = user_status(user)
     if status == "pending":
-        return False, "Account pending admin approval — predictions are disabled until approved."
+        user = activate_pending_user(user.id) or user
+        status = user_status(user)
     if status == "banned" or not user.is_active:
         return False, "Account is suspended — contact support."
     if user.signals_remaining <= 0:
@@ -37,7 +38,28 @@ def can_use_predictions(user: User | None) -> tuple[bool, str]:
     return True, ""
 
 
+def activate_pending_user(user_id: int) -> User | None:
+    """Activate an account left 'pending' from when registration needed admin approval."""
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == user_id).first()
+        if not user:
+            return None
+        if user_status(user) == "pending":
+            user.status = "active"
+            user.is_active = True
+            if (user.signals_remaining or 0) <= 0:
+                user.signals_remaining = DEFAULT_SIGNALS_QUOTA
+            db.commit()
+            db.refresh(user)
+        db.expunge(user)
+        return user
+    finally:
+        db.close()
+
+
 def decrement_quota(user_id: int) -> tuple[bool, str]:
+    activate_pending_user(user_id)
     db = SessionLocal()
     try:
         user = db.query(User).filter(User.id == user_id).first()

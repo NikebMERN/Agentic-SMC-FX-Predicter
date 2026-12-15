@@ -62,9 +62,11 @@ def check_day_limits(
 
         todays = q.order_by(Trade.opened_at.asc()).all()
         result["trades_today"] = len(todays)
-        if len(todays) >= profile.max_trades_per_day:
+        from services.risk_controls import get_control
+        max_trades = int(get_control("max_trades_per_day"))
+        if len(todays) >= max_trades:
             result["allowed"] = False
-            result["reason"] = f"Max {profile.max_trades_per_day} trades/day reached"
+            result["reason"] = f"Max {max_trades} trades/day reached"
             return result
 
         open_pair = [

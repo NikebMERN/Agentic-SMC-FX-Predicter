@@ -70,10 +70,16 @@ def test_news_unavailable_when_provider_misconfigured():
     assert any("unavailable" in str(i.get("title", "")).lower() for i in assessment.items)
 
 
-def test_none_provider_stays_low_risk():
+def test_none_provider_reports_not_checked():
+    from services.news_filter import clear_events
+    clear_events()
     assessment = evaluate_news("EURUSD", "bullish", provider_name="none")
-    assert assessment.risk in ("low", "medium", "high", "block")
+    # No source configured: say so instead of presenting "low risk"
+    assert assessment.risk == "not_checked"
+    assert assessment.checked is False
     assert assessment.unavailable is False
+    assert assessment.size_mult == 1.0
+    assert any("not checked" in str(i.get("title", "")).lower() for i in assessment.items)
 
 
 def test_fuzzy_min_similarity_rejects():

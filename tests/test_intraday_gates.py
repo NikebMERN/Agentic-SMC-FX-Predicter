@@ -38,6 +38,15 @@ def test_spread_vs_sl_gate():
     assert bad["ok"] is False
 
 
+def test_unknown_spread_uses_profile_default():
+    profile = get_profile("intraday")
+    tight = check_spread_vs_sl(None, 3.0, profile)  # 0.8 typical spread on a 3-pip SL
+    assert tight["ok"] is False and tight["assumed"] is True
+    assert "typical spread" in tight["reason"]
+    wide = check_spread_vs_sl(None, 20.0, profile)
+    assert wide["ok"] is True and wide["assumed"] is True
+
+
 def test_tp_beyond_atr_rejected():
     analysis = {
         "symbol": "EURUSD",

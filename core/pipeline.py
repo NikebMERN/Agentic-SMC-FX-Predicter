@@ -68,7 +68,11 @@ def build_signal_bundle(
     news = evaluate_news(symbol, direction)
     if news.block:
         warnings.append("High-impact news window — entries blocked or size cut")
-    if news.items:
+    if not news.checked:
+        warnings.append("Fundamentals unavailable: no news source configured (technical-only signal)")
+    elif news.unavailable:
+        warnings.append("Fundamentals unavailable: economic calendar could not be checked")
+    elif news.items:
         warnings.append(f"{len(news.items)} news item(s) influencing assessment")
 
     session_q = float((analysis.get("session") or {}).get("weight") or 0.5)
@@ -117,11 +121,22 @@ def build_signal_bundle(
             plan.risk_pct = (plan.risk_pct or 0) * news.size_mult
             warnings.append(f"News size multiplier applied: {news.size_mult}")
 
+    news_dict = news.to_dict()
+    news_dict["fundamentals_status"] = (
+        "available" if news.checked and not news.unavailable else "fundamentals unavailable"
+    )
+    try:
+        from services.oanda_sentiment import get_sentiment
+        sentiment = get_sentiment(symbol)  # context only: never feeds confidence
+    except Exception as exc:
+        sentiment = {"available": False, "note": f"Sentiment unavailable: {exc}"}
+
     return SignalBundle(
         setup=setup,
         confidence=conf,
         plan=plan,
-        news=news.to_dict(),
+        sentiment=sentiment,
+        news=news_dict,
         mtf_alignment=mtf_alignment,
         warnings=warnings,
     )

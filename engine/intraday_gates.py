@@ -75,19 +75,26 @@ def check_spread_vs_sl(
     profile: TradeProfile | None = None,
 ) -> dict:
     profile = profile or get_profile()
-    if spread_pips is None or sl_pips is None or sl_pips <= 0:
-        return {"ok": True, "reason": None, "pct": None}
+    if sl_pips is None or sl_pips <= 0:
+        return {"ok": True, "reason": None, "pct": None, "assumed": False}
+    # Live spread unknown (candle feeds carry none): judge with the profile's typical
+    # spread instead of skipping the check, so a stop the spread would eat is still vetoed.
+    assumed = spread_pips is None
+    if assumed:
+        spread_pips = float(profile.spread_pips_default)
     pct = 100.0 * float(spread_pips) / float(sl_pips)
     if pct > profile.max_spread_pct_of_sl:
+        label = "typical spread" if assumed else "Spread"
         return {
             "ok": False,
             "reason": (
-                f"Spread {spread_pips:.1f} pips is {pct:.0f}% of SL "
+                f"{label} {spread_pips:.1f} pips is {pct:.0f}% of SL "
                 f"(max {profile.max_spread_pct_of_sl:.0f}%)"
             ),
             "pct": pct,
+            "assumed": assumed,
         }
-    return {"ok": True, "reason": None, "pct": pct}
+    return {"ok": True, "reason": None, "pct": pct, "assumed": assumed}
 
 
 def structure_atr_for_profile(analysis: dict, profile: TradeProfile | None = None) -> float:

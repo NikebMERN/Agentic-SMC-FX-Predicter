@@ -69,7 +69,9 @@ def format_confirmation_message(payload: dict) -> str:
         raw = payload.get(name)
         return "N/A" if raw in (None, "") else raw
     return (
-        f"Setup confirmed - {value('symbol')} {value('direction')}\n\n"
+        f"READY TO ENTER - {value('symbol')} {value('direction')}\n"
+        f"Your waiting setup has confirmed. Check price before entering; "
+        f"levels move if price has run.\n\n"
         f"Entry: {value('entry')}\nStop Loss: {value('stop_loss')}\n"
         f"Take Profit: {value('take_profit')}\nRisk Reward: {value('risk_reward')}\n"
         f"Confidence: {value('confidence')}\nLot size: {value('lot_size')}\n"
@@ -100,6 +102,12 @@ def _deliver(row: NotificationDelivery, payload: dict) -> tuple[bool, str | None
         )
         return bool(note), None if note else "website notification insert failed"
     if row.channel == "telegram":
+        try:
+            from services.shared_profile import get_preferences
+            if not get_preferences(row.user_id).get("ready_alerts", True):
+                return True, "skipped: user turned READY TO ENTER alerts off"
+        except Exception:
+            pass
         ok = notify_user(row.user_id, format_confirmation_message(payload))
         return ok, None if ok else "Telegram account unavailable or delivery failed"
     if row.channel == "push":

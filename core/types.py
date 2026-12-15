@@ -99,6 +99,7 @@ class SignalBundle:
     confidence: ConfidenceBreakdown | None = None
     plan: TradePlan | None = None
     news: dict[str, Any] = field(default_factory=dict)
+    sentiment: dict[str, Any] = field(default_factory=dict)
     mtf_alignment: float = 0.0
     warnings: list[str] = field(default_factory=list)
     disclaimer: str = (
@@ -111,6 +112,7 @@ class SignalBundle:
             "confidence": self.confidence.to_dict() if self.confidence else None,
             "plan": self.plan.to_dict() if self.plan else None,
             "news": self.news,
+            "sentiment": self.sentiment,
             "mtf_alignment": round(float(self.mtf_alignment), 4),
             "warnings": list(self.warnings),
             "disclaimer": self.disclaimer,

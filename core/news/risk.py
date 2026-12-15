@@ -12,7 +12,7 @@ from services.news_filter import NewsEvent, is_high_impact_near, register_events
 
 @dataclass
 class NewsAssessment:
-    risk: str = "low"  # low|medium|high|block|unavailable
+    risk: str = "low"  # low|medium|high|block|unavailable|not_checked
     bias: float = 0.0  # -1..1 alignment-agnostic directional lean for base currency
     alignment: float = 0.0  # -1..1 vs technical direction
     items: list[dict[str, Any]] = field(default_factory=list)
@@ -20,6 +20,8 @@ class NewsAssessment:
     size_mult: float = 1.0
     widen_sl: bool = False
     unavailable: bool = False
+    checked: bool = True  # False when no news source is configured (NEWS_PROVIDER=none)
+    source: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -31,6 +33,8 @@ class NewsAssessment:
             "size_mult": self.size_mult,
             "widen_sl": self.widen_sl,
             "unavailable": self.unavailable,
+            "checked": self.checked,
+            "source": self.source,
         }
 
 
@@ -177,6 +181,15 @@ def evaluate_news(
         size_mult = 1.0
         widen = False
 
+    checked = provider.name != "none"
+    if not checked and risk == "low":
+        # No calendar/headline source: say so instead of presenting "low risk".
+        risk = "not_checked"
+        items.append({
+            "title": "News not checked: no news source configured (NEWS_PROVIDER=none)",
+            "impact": "unknown",
+        })
+
     return NewsAssessment(
         risk=risk,
         bias=bias,
@@ -186,4 +199,6 @@ def evaluate_news(
         size_mult=size_mult,
         widen_sl=widen,
         unavailable=False,
+        checked=checked,
+        source=provider.name,
     )

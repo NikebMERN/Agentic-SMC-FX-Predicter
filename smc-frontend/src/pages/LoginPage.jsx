@@ -8,8 +8,9 @@ export default function LoginPage() {
   const { login, isAuthenticated } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const redirectTo = location.state?.from || "/feedback";
-  const [email, setEmail] = useState("");
+  const redirectTo = location.state?.from || "/";
+  const justRegistered = Boolean(location.state?.registered);
+  const [email, setEmail] = useState(location.state?.email || "");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [step, setStep] = useState("login");
@@ -23,8 +24,8 @@ export default function LoginPage() {
     e.preventDefault();
     setError("");
     try {
-      const res = await login(email, password);
-      navigate(res.status === "pending" && !String(redirectTo).startsWith("/predict") ? "/feedback" : redirectTo);
+      await login(email, password);
+      navigate(redirectTo);
     } catch (err) {
       if (err.status === 403 && err.body?.status === "banned") {
         setError("Account suspended.");
@@ -39,6 +40,11 @@ export default function LoginPage() {
       <div className="w-full max-w-md rounded-lg border border-slate-700 bg-slate-900 p-8">
         <h1 className="mb-2 text-xl font-semibold text-white">Sign in</h1>
         <p className="mb-6 text-sm text-slate-400">SmartFlow AI — SMC/ICT predictions</p>
+        {justRegistered && (
+          <p className="mb-4 rounded-md border border-emerald-700/60 bg-emerald-950/40 px-3 py-2 text-sm text-emerald-200">
+            Account created. Sign in to start analyzing.
+          </p>
+        )}
 
         {step === "login" && (
           <form onSubmit={handleLogin}>
@@ -58,7 +64,7 @@ export default function LoginPage() {
               Forgot password?
             </button>
           <p className="mt-4 text-center text-sm text-slate-400">
-            No account? <Link to="/register" className="text-sky-400">Register for approval</Link>
+            No account? <Link to="/register" className="text-sky-400">Create one</Link>
           </p>
           <p className="mt-2 text-center text-sm">
             <Link to="/" className="text-slate-500 hover:text-sky-400">← Back to currency list</Link>

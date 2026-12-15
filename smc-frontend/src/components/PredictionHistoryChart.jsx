@@ -1,31 +1,44 @@
-import MarketChart from "./MarketChart.jsx";
+import AnalysisChart from "./AnalysisChart.jsx";
 
-function shortTime(iso) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso).slice(5, 16);
-  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+function toEpoch(t) {
+  if (typeof t === "number") return t;
+  const ms = Date.parse(String(t).replace(" ", "T"));
+  return Number.isNaN(ms) ? null : Math.floor(ms / 1000);
 }
 
-export default function PredictionHistoryChart({ candles, entry, target, invalidation, actual, predictedAt }) {
-  if (!candles?.length) {
-    return <p className="py-6 text-center text-sm text-slate-500">No 60min candle data for this prediction.</p>;
+/** History chart: the saved analysis chart (+ candles after the signal), or a levels-only fallback. */
+export default function PredictionHistoryChart({ data }) {
+  if (!data) return null;
+  let chart = data.chart;
+  if (!chart?.candles?.length) {
+    const candles = (data.candles || [])
+      .map((c) => ({ ...c, time: toEpoch(c.time) }))
+      .filter((c) => c.time);
+    chart = {
+      symbol: data.symbol,
+      interval: data.interval,
+      candles,
+      zones: [],
+      markers: [],
+      levels: [
+        data.entry_price > 0 && { kind: "entry", price: data.entry_price, label: "Entry" },
+        data.invalidation_price > 0 && { kind: "sl", price: data.invalidation_price, label: "SL" },
+        data.target_price > 0 && { kind: "tp", price: data.target_price, label: "TP" },
+      ].filter(Boolean),
+    };
   }
-
-  const lines = [
-    entry > 0 && { price: entry, color: "#22c55e", title: "Entry" },
-    target > 0 && { price: target, color: "#a855f7", title: "Target" },
-    invalidation > 0 && { price: invalidation, color: "#ef4444", title: "Stop" },
-    actual > 0 && { price: actual, color: "#fbbf24", title: "Actual" },
-  ].filter(Boolean);
-
   return (
-    <div className="mt-3 rounded-lg border border-slate-700 bg-slate-950/50 p-2">
-      <p className="mb-2 text-xs text-slate-400">
-        {candles.length} bars
-        {predictedAt && ` · predicted ${shortTime(predictedAt)}`}
-      </p>
-      <MarketChart candles={candles} lines={lines} height={260} />
+    <div className="mt-3">
+      <AnalysisChart
+        chart={chart}
+        height={360}
+        title={`${data.symbol} · ${chart.interval || data.interval} · ${chart.after?.length ? `${chart.after.length} candles after the signal` : "at signal time"}`}
+      />
+      {!data.chart && (
+        <p className="mt-1 text-[11px] text-slate-500">
+          Older signal: only entry/stop/target were saved, so zones and structure are not shown.
+        </p>
+      )}
     </div>
   );
 }

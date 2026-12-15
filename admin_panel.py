@@ -584,6 +584,82 @@ def set_ban(admin_id, user_id):
         db.close()
 
 
+@admin_bp.route("/admin/api/users/<int:user_id>/trading", methods=["GET"])
+@admin_required
+def admin_user_trading(admin_id, user_id):
+    """A user's saved strategy settings, wallet/risk and 90-day verified performance."""
+    from engine.strictness import for_confidence
+    from services.shared_profile import get_preferences, get_trading_profile
+    from services.user_performance import user_performance
+    prefs = get_preferences(user_id)
+    strict = for_confidence(prefs["min_confidence"])
+    return jsonify({
+        "preferences": prefs,
+        "strictness": strict.to_dict() if strict else None,
+        "profile": get_trading_profile(user_id),
+        "performance": user_performance(user_id, days=90),
+    })
+
+
+@admin_bp.route("/admin/api/performance/curve", methods=["GET"])
+@admin_required
+def admin_performance_curve(admin_id):
+    """Platform equity curve in R from verified outcomes of every user's signals."""
+    from services.user_performance import user_performance
+    try:
+        days = max(1, min(int(request.args.get("days", 90)), 365))
+    except ValueError:
+        return jsonify({"error": "days must be a number"}), 400
+    return jsonify(user_performance(None, days=days))
+
+
+@admin_bp.route("/admin/api/risk-controls", methods=["GET", "PUT"])
+@admin_required
+def admin_risk_controls(admin_id):
+    from services.risk_controls import list_controls, update_controls
+    if request.method == "PUT":
+        data = request.get_json(silent=True) or {}
+        try:
+            out = update_controls(data)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        log_admin_action(admin_id, "risk_controls_update", "settings", None, data)
+        return jsonify(out)
+    return jsonify(list_controls())
+
+
+@admin_bp.route("/admin/api/quota-requests", methods=["GET"])
+@admin_required
+def admin_quota_requests(admin_id):
+    from services.quota_requests import list_for_admin
+    status = request.args.get("status", "pending")
+    return jsonify({"requests": list_for_admin(status)})
+
+
+@admin_bp.route("/admin/api/quota-requests/<int:request_id>/<decision>", methods=["POST"])
+@admin_required
+def admin_decide_quota_request(admin_id, request_id, decision):
+    from services.quota_requests import QuotaRequestError, decide_request
+    if decision not in ("approve", "reject"):
+        return jsonify({"error": "decision must be approve or reject"}), 400
+    data = request.get_json(silent=True) or {}
+    amount = data.get("amount")
+    try:
+        row = decide_request(
+            request_id, admin_id,
+            approve=decision == "approve",
+            amount=int(amount) if amount not in (None, "") else None,
+            note=data.get("note"),
+        )
+    except (QuotaRequestError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), getattr(exc, "code", 400)
+    log_admin_action(
+        admin_id, f"quota_request_{decision}", "quota_request", request_id,
+        {"granted": row.get("granted_amount"), "user_id": row.get("user_id")},
+    )
+    return jsonify({"request": row})
+
+
 @admin_bp.route("/admin/api/users/<int:user_id>/approve", methods=["POST"])
 @admin_required
 def approve_user_route(admin_id, user_id):

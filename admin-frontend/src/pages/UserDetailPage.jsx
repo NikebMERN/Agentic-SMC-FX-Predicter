@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../api/client.js";
 import PageAlerts from "../components/PageAlerts.jsx";
+import EquityChart from "../components/EquityChart.jsx";
 import {
   formatFeedbackLabel,
   formatMarketDirection,
@@ -15,6 +16,7 @@ export default function UserDetailPage() {
   const { id } = useParams();
   const [detail, setDetail] = useState(null);
   const [history, setHistory] = useState(null);
+  const [trading, setTrading] = useState(null);
   const [quota, setQuota] = useState("");
   const [tab, setTab] = useState("predictions");
   const [error, setError] = useState("");
@@ -29,6 +31,7 @@ export default function UserDetailPage() {
       setDetail(d);
       setHistory(h);
       setQuota(String(d.user?.signals_remaining ?? 0));
+      api(`/users/${id}/trading`).then(setTrading).catch(() => setTrading(null));
     } catch (e) {
       setError(e.message);
     } finally {
@@ -104,6 +107,48 @@ export default function UserDetailPage() {
           {detail.counts?.predictions ?? 0} predictions · {detail.counts?.trades ?? 0} trades · {detail.counts?.feedback ?? 0} feedback
         </span>
       </div>
+
+      {trading && (
+        <div className="mb-6 grid gap-3 lg:grid-cols-3">
+          <div className="rounded-lg border border-[#30363d] bg-[#161b22] p-4 text-sm">
+            <h2 className="mb-2 font-medium">Trading settings</h2>
+            <dl className="grid grid-cols-2 gap-y-1 text-xs">
+              <dt className="text-[#8b949e]">Strategy</dt>
+              <dd>{{ both: "SMC + ICT", smc: "SMC only", ict: "ICT only" }[trading.preferences.strategy]}</dd>
+              <dt className="text-[#8b949e]">Style</dt>
+              <dd>{trading.preferences.trading_style}</dd>
+              <dt className="text-[#8b949e]">Timeframes</dt>
+              <dd>
+                {trading.preferences.timeframe_mode === "custom" && trading.preferences.timeframes
+                  ? Object.values(trading.preferences.timeframes).join(" → ")
+                  : "auto"}
+              </dd>
+              <dt className="text-[#8b949e]">Min confidence</dt>
+              <dd>{trading.preferences.min_confidence}% · {trading.strictness?.level?.replace("_", " ")}</dd>
+              <dt className="text-[#8b949e]">Balance</dt>
+              <dd>{trading.profile.balance ? `$${trading.profile.balance}` : "not set"}</dd>
+              <dt className="text-[#8b949e]">Risk / trade</dt>
+              <dd>{trading.profile.risk_pct}%</dd>
+              <dt className="text-[#8b949e]">Max daily loss</dt>
+              <dd>{trading.preferences.max_daily_loss_pct}%</dd>
+            </dl>
+          </div>
+          <div className="rounded-lg border border-[#30363d] bg-[#161b22] p-4 lg:col-span-2">
+            <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+              <h2 className="font-medium">Performance (90 days, verified)</h2>
+              <span className="text-xs text-[#8b949e]">
+                {trading.performance.summary.total_r > 0 ? "+" : ""}
+                {trading.performance.summary.total_r} R ·{" "}
+                {trading.performance.summary.win_rate == null
+                  ? "no decided trades"
+                  : `${Math.round(trading.performance.summary.win_rate * 100)}% win`}{" "}
+                · {trading.performance.summary.verified} verified · {trading.performance.summary.pending} open
+              </span>
+            </div>
+            <EquityChart points={trading.performance.equity} height={180} />
+          </div>
+        </div>
+      )}
 
       <div className="mb-3 flex flex-wrap gap-2">
         {tabs.map(([key, label, count]) => (

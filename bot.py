@@ -5,7 +5,14 @@ import math
 
 from telegram import Bot, Update, InlineKeyboardButton, InlineKeyboardMarkup  # type: ignore
 from telegram.error import Conflict, NetworkError, RetryAfter, TimedOut  # type: ignore
-from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes  # type: ignore
+from telegram.ext import (  # type: ignore
+    ApplicationBuilder,
+    ApplicationHandlerStop,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    TypeHandler,
+)
 
 from services.user_access import decrement_quota, increment_quota, can_use_predictions, DEFAULT_SIGNALS_QUOTA
 from engine.data import normalize_symbol
@@ -15,7 +22,7 @@ from services.prediction_record import record_prediction_from_result
 from services.telegram_link import get_user_by_chat, get_or_register_telegram_user, redeem_link_code, unlink_user
 from services.user_feedback_service import submit_feedback
 from utils.compliance import DISCLAIMER
-from utils.config import TELEGRAM_BOT_TOKEN
+from utils.config import TELEGRAM_ALLOWED_USER_IDS, TELEGRAM_BOT_TOKEN
 from utils.logger import get_logger
 from utils import settings as runtime_settings
 from utils.settings import get_supported_pairs
@@ -27,6 +34,18 @@ _SEND_RETRIES = 3
 
 # Per-chat thin-client preferences (balance/risk/target/pause/confidence)
 _CHAT_PREFS: dict[str, dict] = {}
+
+
+def _analysis_prefs(user_id: int | None) -> dict:
+    """predict kwargs from the account's saved preferences (defaults when unknown)."""
+    from services.shared_profile import PREFERENCE_DEFAULTS, analysis_kwargs
+    if user_id:
+        try:
+            return analysis_kwargs(user_id)
+        except Exception as exc:
+            log.warning("preferences unavailable for user %s: %s", user_id, exc)
+    return {"strategy_mode": PREFERENCE_DEFAULTS["strategy"], "trading_style": PREFERENCE_DEFAULTS["trading_style"],
+            "timeframes": None, "min_confidence": PREFERENCE_DEFAULTS["min_confidence"]}
 
 
 def _prefs(chat_id: str) -> dict:
@@ -72,9 +91,16 @@ async def safe_edit(message, text: str, **kwargs):
     return await _send_with_retry(lambda: message.edit_text(text, **kwargs), label="edit")
 
 
-def _pair_keyboard() -> InlineKeyboardMarkup:
+def _ranked_pairs(sort: str = "tradeable", *, live: bool = False) -> dict:
+    """Pairs in the same order as the web app. live=False skips the OANDA price call
+    (session-based ranking only) so it is safe inside async handlers."""
+    from services.pair_ranking import rank_pairs
+    return rank_pairs(get_supported_pairs(), sort, live_prices=None if live else {})
+
+
+def _pair_keyboard(pairs: list[str] | None = None) -> InlineKeyboardMarkup:
     rows, row = [], []
-    for pair in get_supported_pairs():
+    for pair in pairs or _ranked_pairs()["pairs"]:
         row.append(InlineKeyboardButton(pair, callback_data=f"predict:{pair}"))
         if len(row) == 3:
             rows.append(row)
@@ -125,8 +151,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "SmartFlow AI — SMC/ICT signal engine.\n\n"
         + welcome
         + f"\n\n{DISCLAIMER}\n\n"
-        "Commands: /signal EURUSD, /scan, /predict, /pairs, /setbalance, "
-        "/setrisk, /target, /news, /stats, /pause, /feedback, /link CODE, /unlink"
+        "Trade: /best (what to enter now), /signal EURUSD, /pairs, /lot\n"
+        "Settings: /settings, /strategy, /style, /tf, /confidence, /setbalance, /setrisk, /target\n"
+        "Account: /stats, /history, /request, /pause, /feedback, /news, /link CODE, /unlink"
     )
     sent = await safe_reply(update.message, text, reply_markup=_pair_keyboard())
     if sent is None:
@@ -241,23 +268,27 @@ async def _run_prediction(
         "4. News filter\n\n"
         "This takes a moment."
     )
+    balance, risk_pct = prefs.get("balance"), prefs.get("risk_pct")
+    analysis = _analysis_prefs(user_id)
+    if user_id:
+        # Same wallet and risk as the user's web account
+        from services.shared_profile import get_trading_profile
+        profile = await asyncio.to_thread(get_trading_profile, user_id)
+        balance = profile["balance"] or balance
+        risk_pct = profile["risk_pct"] or risk_pct
     try:
-        result = await asyncio.to_thread(analyze_pair, symbol)
-        # Respect user confidence threshold for push-style presentation
-        signal = result.get("signal_v2") or (result.get("prediction") or {})
-        conf = (signal.get("confidence") if isinstance(signal, dict) else None) or {}
-        score = float(conf.get("score") or ((result.get("decision") or {}).get("confidence") or 0) * 100)
-        if score < float(prefs.get("min_confidence", 50)):
-            await send_result(
-                f"{symbol}: score {score:.0f} below your threshold "
-                f"({prefs.get('min_confidence')}). Watch only.\n\n{DISCLAIMER}"
-            )
-            return
+        # Strategy, style, timeframe breakdown and confidence level are the user's saved
+        # preferences (same as the website); the engine applies the strictness itself.
+        result = await asyncio.to_thread(
+            analyze_pair, symbol, balance=balance, risk_pct=risk_pct,
+            strategy=analysis["strategy_mode"], trading_style=analysis["trading_style"],
+            timeframes=analysis["timeframes"], min_confidence=analysis["min_confidence"],
+        )
         review = await asyncio.to_thread(
             record_prediction_from_result,
             user_id=user_id,
             result=result,
-            horizon="intraday",
+            horizon=analysis["trading_style"],
             source="telegram",
         )
         text = format_signal_message(result)
@@ -344,33 +375,75 @@ async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/best (and /scan): what can be entered right now, with the user's saved settings."""
     prefs = _prefs(str(update.effective_chat.id))
     if prefs.get("paused"):
         await safe_reply(update.message, "Paused. /pause off to resume.")
         return
-    pairs = get_supported_pairs()[:6]
-    await safe_reply(update.message, f"Scanning {', '.join(pairs)}...")
-    lines = ["Scan results (above your confidence threshold only):"]
-    for pair in pairs:
-        try:
-            result = await asyncio.to_thread(analyze_pair, pair)
-            signal = result.get("signal_v2") or {}
-            conf = signal.get("confidence") or {}
-            score = float(conf.get("score") or 0)
-            if score < float(prefs.get("min_confidence", 50)):
-                continue
-            setup = signal.get("setup") or {}
-            action = (result.get("decision") or {}).get("action")
-            lines.append(
-                f"• {pair}: {action} {score:.0f}/100 "
-                f"{setup.get('name') or ''} {setup.get('direction') or ''}".strip()
-            )
-        except Exception as exc:
-            lines.append(f"• {pair}: error ({exc})")
-    if len(lines) == 1:
-        lines.append("No pairs currently above your confidence threshold.")
-    lines.append(f"\n{DISCLAIMER}")
+    from services.opportunities import scanning_blocked
+    blocked = await asyncio.to_thread(scanning_blocked)
+    if blocked:
+        await safe_reply(update.message, blocked)
+        return
+    user = await _chat_user(update)
+    ok, msg = await asyncio.to_thread(_check_user_access, user.id)
+    if not ok:
+        await safe_reply(update.message, msg)
+        return
+    ok, quota_msg = await asyncio.to_thread(decrement_quota, user.id)
+    if not ok:
+        await safe_reply(update.message, quota_msg)
+        return
+    from services.opportunities import scan
+    from services.shared_profile import get_preferences, get_trading_profile
+    p = await asyncio.to_thread(get_preferences, user.id)
+    profile = await asyncio.to_thread(get_trading_profile, user.id)
+    await safe_reply(
+        update.message,
+        f"Scanning the most tradeable pairs ({p['strategy'].upper()}, {p['trading_style']}, "
+        f"min confidence {p['min_confidence']}%)... this takes about a minute.",
+    )
+    try:
+        out = await asyncio.to_thread(
+            scan, p["trading_style"], p["strategy"], balance=profile["balance"],
+            risk_pct=profile["risk_pct"], min_confidence=float(p["min_confidence"]),
+        )
+    except Exception as exc:
+        await asyncio.to_thread(increment_quota, user.id)
+        log.exception("Telegram scan failed")
+        await safe_reply(update.message, f"Scan failed: {exc}")
+        return
+    lines = [out.get("message") or "Scan complete.", ""]
+    for o in out.get("opportunities") or []:
+        bucket = o.get("bucket")
+        if bucket == "enter_now":
+            lines.append(f"ENTER NOW {o['symbol']} {o['action'].replace('_BIAS', '')} @ {o['entry']} "
+                         f"SL {o['stop_loss']} TP {o['take_profit']} RR {o.get('risk_reward')} "
+                         f"({round(o['confidence'] * 100)}%)")
+        elif bucket == "pending":
+            pl = o["limit_plan"]
+            lines.append(f"PLACE {pl['order']} {o['symbol']} @ {pl['entry']} SL {pl['stop_loss']} "
+                         f"TP {pl['take_profit']} RR {pl['risk_reward']} (valid ~{pl.get('valid_hours', 4)}h)")
+        elif bucket == "watch":
+            lines.append(f"WATCH {o['symbol']}: {o.get('waiting_for') or 'waiting for confirmation'}")
+        elif bucket == "skip":
+            reason = (o.get("blockers") or ["no setup"])[0]
+            lines.append(f"skip {o['symbol']}: {reason}")
+        else:
+            lines.append(f"{o['symbol']}: analysis failed")
+    lines.append(f"\n({quota_msg})\n/signal PAIR for the full analysis.\n{DISCLAIMER}")
     await safe_reply(update.message, "\n".join(lines))
+
+
+async def _chat_user(update: Update):
+    """The platform account behind this chat (registers one on first use)."""
+    tg = update.effective_user
+    return await asyncio.to_thread(
+        get_or_register_telegram_user,
+        str(update.effective_chat.id),
+        tg.username if tg else None,
+        tg.first_name if tg else None,
+    )
 
 
 async def setbalance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -385,7 +458,10 @@ async def setbalance_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await safe_reply(update.message, "Balance must be a positive number.")
         return
     _prefs(str(update.effective_chat.id))["balance"] = bal
-    await safe_reply(update.message, f"Balance set to ${bal:.2f}")
+    from services.shared_profile import set_balance
+    user = await _chat_user(update)
+    await asyncio.to_thread(set_balance, user.id, bal)
+    await safe_reply(update.message, f"Balance set to ${bal:.2f} (also used by the web app).")
 
 
 async def setrisk_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -400,7 +476,10 @@ async def setrisk_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_reply(update.message, "Risk must be between 0 and 5 (%).")
         return
     _prefs(str(update.effective_chat.id))["risk_pct"] = risk
-    await safe_reply(update.message, f"Risk per trade set to {risk}%")
+    from services.shared_profile import set_risk_pct
+    user = await _chat_user(update)
+    await asyncio.to_thread(set_risk_pct, user.id, risk)
+    await safe_reply(update.message, f"Risk per trade set to {risk}% (also used by the web app).")
 
 
 async def target_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -415,7 +494,108 @@ async def target_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_reply(update.message, "Target must be between 0 and 20 (%).")
         return
     _prefs(str(update.effective_chat.id))["daily_target_pct"] = tgt
-    await safe_reply(update.message, f"Daily profit target set to {tgt}%")
+    if await _save_pref(update, {"daily_target_pct": tgt}) is not None:
+        await safe_reply(update.message, f"Daily profit target set to {tgt}% (web and Telegram)")
+
+
+async def _save_pref(update: Update, patch: dict) -> dict | None:
+    """Validate + save a preference for this chat's account; replies with the error."""
+    from services.shared_profile import set_preferences
+    user = await _chat_user(update)
+    try:
+        return await asyncio.to_thread(set_preferences, user.id, patch)
+    except (TypeError, ValueError) as exc:
+        await safe_reply(update.message, f"Not saved: {exc}")
+        return None
+
+
+def _settings_text(p: dict) -> str:
+    from engine.strictness import describe, for_confidence
+    tfs = p.get("timeframes") if p.get("timeframe_mode") == "custom" else None
+    strict = for_confidence(p["min_confidence"])
+    return (
+        "Your analysis settings (shared with the website):\n"
+        f"Strategy: {STRATEGY_LABELS.get(p['strategy'], p['strategy'])}\n"
+        f"Style: {STYLE_LABELS.get(p['trading_style'], p['trading_style'])}\n"
+        f"Timeframes: {' > '.join(tfs[k] for k in ('bias', 'structure', 'entry', 'execution')) if tfs else 'auto (by style)'}\n"
+        f"Min confidence: {p['min_confidence']}%\n  {describe(strict)}\n"
+        f"Daily target: {p['daily_target_pct']}% | Max daily loss: {p['max_daily_loss_pct']}%\n\n"
+        "Change: /strategy smc|ict|both  /style scalp|intraday|daily  /tf auto | /tf 4h 1h 15m 5m  /confidence 40-90"
+    )
+
+
+STRATEGY_LABELS = {"both": "SMC + ICT", "smc": "SMC only", "ict": "ICT only"}
+STYLE_LABELS = {"scalping": "Scalp", "intraday": "Intraday", "swing": "Daily / swing"}
+
+
+async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from services.shared_profile import get_preferences
+    user = await _chat_user(update)
+    p = await asyncio.to_thread(get_preferences, user.id)
+    await safe_reply(update.message, _settings_text(p))
+
+
+async def strategy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await safe_reply(update.message, "Usage: /strategy smc | ict | both")
+        return
+    p = await _save_pref(update, {"strategy": context.args[0].lower()})
+    if p:
+        await safe_reply(update.message, f"Strategy set to {STRATEGY_LABELS[p['strategy']]}.")
+
+
+async def style_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await safe_reply(update.message, "Usage: /style scalp | intraday | daily")
+        return
+    p = await _save_pref(update, {"trading_style": context.args[0].lower()})
+    if p:
+        await safe_reply(update.message, f"Trading style set to {STYLE_LABELS.get(p['trading_style'], p['trading_style'])}.")
+
+
+async def tf_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = [a.lower() for a in (context.args or [])]
+    if args == ["auto"]:
+        p = await _save_pref(update, {"timeframe_mode": "auto", "timeframes": None})
+        if p:
+            await safe_reply(update.message, "Timeframes: automatic, chosen by your trading style.")
+        return
+    if len(args) != 4:
+        await safe_reply(
+            update.message,
+            "Usage: /tf BIAS STRUCTURE ENTRY EXECUTION, highest first.\n"
+            "Example: /tf 4h 1h 15m 5m   or   /tf auto\nTimeframes: daily 4h 1h 30m 15m 5m 1m",
+        )
+        return
+    tfs = dict(zip(("bias", "structure", "entry", "execution"), args))
+    try:
+        from engine.trading_style import normalize_breakdown
+        tfs = normalize_breakdown(tfs)
+    except (TypeError, ValueError) as exc:
+        await safe_reply(update.message, f"Not saved: {exc}")
+        return
+    p = await _save_pref(update, {"timeframe_mode": "custom", "timeframes": tfs})
+    if p:
+        await safe_reply(update.message, "Custom breakdown saved: " + " > ".join(args))
+
+
+async def confidence_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from engine.strictness import describe, for_confidence
+    if not context.args:
+        await safe_reply(
+            update.message,
+            "Usage: /confidence 55\nLower = more (riskier) trades, higher = stricter rules.\n"
+            "35-44 very aggressive, 45-54 aggressive, 55-69 standard, 70-90 strict.",
+        )
+        return
+    try:
+        value = float(str(context.args[0]).removesuffix("%"))
+    except ValueError:
+        await safe_reply(update.message, "Send a number, e.g. /confidence 60")
+        return
+    p = await _save_pref(update, {"min_confidence": value})
+    if p:
+        await safe_reply(update.message, describe(for_confidence(p["min_confidence"])))
 
 
 async def news_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -434,17 +614,75 @@ async def news_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from services.shared_profile import get_preferences, get_trading_profile, user_stats
+
     prefs = _prefs(str(update.effective_chat.id))
+    user = await _chat_user(update)
+    profile = await asyncio.to_thread(get_trading_profile, user.id)
+    saved = await asyncio.to_thread(get_preferences, user.id)
+    stats = await asyncio.to_thread(user_stats, user.id, 30)
+    balance = profile["balance"]
+    win_rate = f"{stats['win_rate']}%" if stats["win_rate"] is not None else "n/a (no resolved trades yet)"
     await safe_reply(
         update.message,
-        "Your settings:\n"
-        f"Balance: ${prefs['balance']:.2f}\n"
-        f"Risk: {prefs['risk_pct']}%\n"
-        f"Daily target: {prefs['daily_target_pct']}%\n"
-        f"Min confidence: {prefs['min_confidence']}\n"
+        "Your account (shared with the web app):\n"
+        f"Balance: {'$' + format(balance, ',.2f') if balance else 'not set - /setbalance 1000'}\n"
+        f"Risk per trade: {profile['risk_pct']}%\n"
+        f"Daily target: {saved['daily_target_pct']}% | Min confidence: {saved['min_confidence']}%\n"
         f"Paused: {prefs['paused']}\n\n"
-        "Per-setup expectancy comes from the web Performance page / backtests.",
+        f"Last 30 days: {stats['analyses']} analyses, {stats['trade_signals']} trade signals\n"
+        f"Resolved: {stats['resolved']} (wins {stats['wins']}, losses {stats['losses']})\n"
+        f"Win rate: {win_rate} | Avg R: {stats['avg_r'] if stats['avg_r'] is not None else 'n/a'}\n\n"
+        "Results are measured against the market (TP/SL or the 4h exit), not self-reported.\n"
+        "/history shows your latest signals.",
     )
+
+
+async def request_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/request [amount] [reason]  - ask an admin for more predictions."""
+    from services.quota_requests import MAX_REQUEST_AMOUNT, QuotaRequestError, create_request, list_for_user
+
+    user = await _chat_user(update)
+    if not context.args:
+        rows = await asyncio.to_thread(list_for_user, user.id, 5)
+        lines = [
+            f"You have {user.signals_remaining} predictions left.",
+            f"Ask for more: /request 20 optional reason (max {MAX_REQUEST_AMOUNT}).",
+        ]
+        for r in rows:
+            granted = f" +{r['granted_amount']}" if r["granted_amount"] else ""
+            lines.append(f"#{r['id']} asked {r['requested_amount']}: {r['status']}{granted}")
+        await safe_reply(update.message, "\n".join(lines))
+        return
+    reason = " ".join(context.args[1:]) or None
+    try:
+        row = await asyncio.to_thread(create_request, user.id, context.args[0], reason, "telegram")
+    except QuotaRequestError as exc:
+        await safe_reply(update.message, f"Could not send request: {exc}")
+        return
+    await safe_reply(
+        update.message,
+        f"Request #{row['id']} for {row['requested_amount']} predictions sent. "
+        "You'll get a message here when an admin decides.",
+    )
+
+
+async def history_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from services.shared_profile import user_history
+
+    user = await _chat_user(update)
+    rows = await asyncio.to_thread(user_history, user.id, 10)
+    if not rows:
+        await safe_reply(update.message, "No signals yet. Try /pairs to pick a pair.")
+        return
+    lines = ["Your last signals (web + Telegram):"]
+    for r in rows:
+        when = (r["when"] or "")[:16].replace("T", " ")
+        conf = f"{float(r['confidence']) * 100:.0f}%" if r["confidence"] is not None and r["confidence"] <= 1 else (r["confidence"] or "-")
+        outcome = r["outcome"] or ("pending" if r["status"] in ("pending", "awaiting_feedback") else r["status"])
+        r_txt = f" ({r['r_multiple']:+.2f}R)" if r["r_multiple"] is not None else ""
+        lines.append(f"#{r['id']} {when} {r['symbol']} {r['action']} conf {conf} -> {outcome}{r_txt}")
+    await safe_reply(update.message, "\n".join(lines))
 
 
 async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -461,7 +699,23 @@ async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def pairs_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await safe_reply(update.message, "Supported pairs:", reply_markup=_pair_keyboard())
+    from services.pair_ranking import SORT_METHODS
+    sort = (context.args[0].lower() if getattr(context, "args", None) else "tradeable")
+    if sort not in SORT_METHODS:
+        await safe_reply(
+            update.message,
+            "Sort options: " + ", ".join(f"/pairs {k} ({v})" for k, v in SORT_METHODS.items()),
+        )
+        return
+    ranked = await asyncio.to_thread(_ranked_pairs, sort, live=True)
+    header = f"Pairs - {SORT_METHODS[sort]}"
+    if ranked.get("market_closed"):
+        header += "\nMarket is closed (weekend)."
+    elif sort == "tradeable" and ranked["details"]:
+        top = ranked["details"][0]
+        header += f"\nTop now: {top['symbol']} ({top['score']}/100: {'; '.join(top['reasons'][:2])})"
+    header += "\nOther orders: /pairs alphabetic | majors | spread | volatility | popular"
+    await safe_reply(update.message, header, reply_markup=_pair_keyboard(ranked["pairs"]))
 
 
 def parse_lot_command_args(args) -> tuple[str, float, float]:
@@ -542,7 +796,37 @@ async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     if isinstance(err, (TimedOut, NetworkError)):
         log.warning("Telegram network error (transient): %s", err)
         return
+    from sqlalchemy.exc import OperationalError as DatabaseOperationalError
+    if isinstance(err, DatabaseOperationalError):
+        log.error("Database unavailable while handling a Telegram update: %s", getattr(err, "orig", err))
+        message = getattr(update, "effective_message", None)
+        if message is not None:
+            await safe_reply(
+                message,
+                "SmartFlow is temporarily unavailable (database offline). Please try again later.",
+            )
+        return
     log.exception("Telegram bot handler error", exc_info=err)
+
+
+def is_user_allowed(user_id: int | None, allowed: frozenset[int] | None = None) -> bool:
+    """TELEGRAM_ALLOWED_USER_IDS gate; an empty list leaves the bot open."""
+    allowed = TELEGRAM_ALLOWED_USER_IDS if allowed is None else allowed
+    if not allowed:
+        return True
+    return user_id is not None and int(user_id) in allowed
+
+
+async def _allowlist_gate(update: object, context: ContextTypes.DEFAULT_TYPE):
+    """Runs before every handler; stops updates from users not on the allowlist."""
+    user = getattr(update, "effective_user", None)
+    if is_user_allowed(getattr(user, "id", None)):
+        return
+    log.warning("Telegram update from non-allowed user id=%s ignored", getattr(user, "id", None))
+    message = getattr(update, "effective_message", None)
+    if message is not None:
+        await safe_reply(message, "This bot is private. Ask the owner to add your Telegram user ID.")
+    raise ApplicationHandlerStop
 
 
 def build_application():
@@ -556,15 +840,26 @@ def build_application():
         .post_init(_post_init)
         .build()
     )
+    application.add_handler(TypeHandler(Update, _allowlist_gate), group=-1)
+    if not TELEGRAM_ALLOWED_USER_IDS:
+        log.warning("TELEGRAM_ALLOWED_USER_IDS is empty - the bot answers anyone who finds it.")
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("predict", predict_command))
     application.add_handler(CommandHandler("signal", signal_command))
     application.add_handler(CommandHandler("scan", scan_command))
+    application.add_handler(CommandHandler("best", scan_command))
+    application.add_handler(CommandHandler("settings", settings_command))
+    application.add_handler(CommandHandler("strategy", strategy_command))
+    application.add_handler(CommandHandler("style", style_command))
+    application.add_handler(CommandHandler("tf", tf_command))
+    application.add_handler(CommandHandler("confidence", confidence_command))
     application.add_handler(CommandHandler("setbalance", setbalance_command))
     application.add_handler(CommandHandler("setrisk", setrisk_command))
     application.add_handler(CommandHandler("target", target_command))
     application.add_handler(CommandHandler("news", news_command))
     application.add_handler(CommandHandler("stats", stats_command))
+    application.add_handler(CommandHandler("history", history_command))
+    application.add_handler(CommandHandler("request", request_command))
     application.add_handler(CommandHandler("pause", pause_command))
     application.add_handler(CommandHandler("pairs", pairs_command))
     application.add_handler(CommandHandler("link", link_command))

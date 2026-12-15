@@ -66,10 +66,14 @@ def size_trade(
     peak_equity: float | None = None,
     realized_pnl_today: float = 0.0,
     profile_name: str | None = None,
+    user_id: int | None = None,
+    account_id: int | None = None,
 ) -> dict:
     """Compute lot size and risk envelope for one setup.
 
     Returns action NO_TRADE with reason when the account cannot safely take the trade.
+    Per-day trade limits are only applied when user_id or account_id is given: they
+    count that user's own trades, never other users' (or a backtest's) trades.
     """
     profile = get_profile(profile_name)
     equity = float(equity if equity is not None else balance)
@@ -87,6 +91,11 @@ def size_trade(
         max_risk = float(section("risk").get("max_risk_pct", max_risk))
     except Exception:
         pass
+    try:
+        from services.risk_controls import get_control
+        max_risk = get_control("max_risk_pct")  # admin "Risk controls" page is authoritative
+    except Exception:
+        pass
     risk_pct = min(risk_pct, max_risk)
     leverage = int(leverage or profile.default_leverage)
     peak_equity = float(peak_equity if peak_equity is not None else max(equity, balance))
@@ -96,24 +105,32 @@ def size_trade(
         else float(entry) - (float(stop_loss) - float(entry)) * profile.min_risk_reward
     )
 
-    # Day / concurrent / streak limits (hard-enforced in code)
-    try:
-        from services.day_limits import check_day_limits
-        day = check_day_limits(symbol, profile=profile)
-        if not day.get("allowed", True):
-            return _no_trade(
-                day.get("reason") or REASON_DAY_LIMIT,
-                balance=balance,
-                equity=equity,
-                risk_pct=risk_pct,
+    # Day / concurrent / streak limits for this user's own trades (hard-enforced in code)
+    if user_id is not None or account_id is not None:
+        try:
+            from services.day_limits import check_day_limits
+            day = check_day_limits(
+                symbol, user_id=user_id, account_id=account_id, profile=profile,
             )
-    except Exception as exc:
-        log.debug("day_limits skipped in size_trade: %s", exc)
+            if not day.get("allowed", True):
+                return _no_trade(
+                    day.get("reason") or REASON_DAY_LIMIT,
+                    balance=balance,
+                    equity=equity,
+                    risk_pct=risk_pct,
+                )
+        except Exception as exc:
+            log.warning("day_limits check failed in size_trade: %s", exc)
 
     # Daily loss / drawdown kill switches
     if balance > 0 and realized_pnl_today < 0:
         loss_pct = abs(realized_pnl_today) / balance * 100.0
-        if loss_pct >= profile.daily_loss_limit_pct:
+        try:
+            from services.risk_controls import get_control
+            daily_limit = get_control("daily_loss_limit_pct")
+        except Exception:
+            daily_limit = profile.daily_loss_limit_pct
+        if loss_pct >= daily_limit:
             return _no_trade(REASON_DAILY_LOSS, balance=balance, equity=equity, risk_pct=risk_pct)
 
     if peak_equity > 0:

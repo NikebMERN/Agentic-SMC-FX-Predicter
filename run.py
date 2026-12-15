@@ -73,6 +73,8 @@ def _database_startup_hint(exc: Exception) -> str:
         "Temporary failure in name resolution",
         "[Errno -2]",
         "nodename nor servname provided",
+        "getaddrinfo failed",  # Windows
+        "[Errno 11001]",       # Windows WSAHOST_NOT_FOUND
     )
     if not any(marker in message for marker in dns_markers):
         return ""
@@ -86,6 +88,28 @@ def _database_startup_hint(exc: Exception) -> str:
         "Service URI/Host from Aiven Quick Connect, confirm the Aiven service "
         "is Running, then update Render DATABASE_URL."
     )
+
+
+def database_ready_for_bot() -> bool:
+    """The Telegram bot touches the database on every message, so check it
+    before polling starts instead of failing on each user's first tap."""
+    try:
+        from sqlalchemy import text
+        from db.session import engine
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as exc:
+        reason = getattr(exc, "orig", None) or exc
+        log.error(
+            "Telegram bot not started: database unreachable (%s).%s "
+            "To run the bot on your own machine without that database, use `npm run bot` "
+            "(local SQLite database).",
+            reason,
+            _database_startup_hint(exc),
+        )
+        return False
+    init_database()
+    return True
 
 
 def _stop_child_processes() -> None:
@@ -1193,6 +1217,14 @@ def cmd_backtest(args) -> int:
                 f"pf={report.get('profit_factor')} max_dd={report['max_drawdown_pct']}% "
                 f"avg_hold={report.get('avg_hold_hours')}h trades/day={report.get('trades_per_day')}"
             )
+            ev = report.get("evaluation") or {}
+            base = ev.get("baseline") or {}
+            print(
+                f"    costs: spread={report['costs']['spread_pips']} pips ({report['costs'].get('spread_source')}) "
+                f"slippage={report['costs']['slippage_pips']} | baseline (reverse) E[R]={base.get('expectancy_r')} "
+                f"| edge={ev.get('edge_vs_baseline_r')}R | {ev.get('verdict')} "
+                f"| Brier={(ev.get('calibration') or {}).get('brier_score')}"
+            )
 
     if not results:
         log.error("No backtest results — refresh CSV data first.")
@@ -1209,7 +1241,7 @@ def cmd_backtest(args) -> int:
     }
     with open(out_path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2)
-    print(f"Report written → {out_path}")
+    print(f"Report written -> {out_path}")
     return 0
 
 
@@ -1319,6 +1351,8 @@ def main():
         if not init_database():
             raise SystemExit(1)
     elif args.command == "bot":
+        if not database_ready_for_bot():
+            sys.exit(1)
         from bot import run_bot
         run_bot()
     elif args.command == "refresh":

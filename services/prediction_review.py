@@ -463,10 +463,11 @@ def list_reviews(
             feedback_due = r.feedback_due_at or r.evaluate_at
             trade_entry, outcome = split_feedback_fields(uf)
             can_record_entry = is_trade_signal(r.predicted_action) and not trade_entry
+            # Outcome feedback only for positions the user says they entered.
             can_record_outcome = (
                 is_trade_signal(r.predicted_action)
                 and not outcome
-                and trade_entry != "DID_NOT_TAKE"
+                and trade_entry == "ENTERED"
             )
             tr = r.training_record
             conflict = tr.conflict if tr else False

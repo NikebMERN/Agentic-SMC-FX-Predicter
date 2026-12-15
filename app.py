@@ -1,6 +1,7 @@
 # app.py
 import json
 import os
+import threading
 import time
 import uuid
 
@@ -184,7 +185,7 @@ def login():
     user = payload["user"]
     status = getattr(user, "status", "active")
     return jsonify({
-        "message": "Login successful" if status == "active" else "Signed in — account pending admin approval.",
+        "message": "Login successful",
         "token": payload["token"],
         "refresh_token": payload.get("refresh_token"),
         "user_id": user.id,
@@ -557,10 +558,8 @@ def _user_has_disclosure(user_id: int) -> bool:
 
 
 def _parse_horizon(data: dict) -> str:
-    raw = (data.get("horizon") or "intraday").strip().lower()
-    if raw not in {"scalping", "intraday", "swing"}:
-        return "intraday"
-    return raw
+    from engine.trading_style import normalize_trading_style
+    return normalize_trading_style(data.get("horizon") or data.get("trading_style") or "intraday")
 
 
 def _check_and_decrement_quota(user_id: int) -> tuple[bool, str]:
@@ -653,6 +652,19 @@ def my_history(user_id):
     return jsonify(get_user_history(user_id, hours=hours, limit=limit))
 
 
+@app.route("/my/performance", methods=["GET"])
+@token_required
+def my_performance(user_id):
+    """Equity curve (R and $), win rate over time and breakdowns from verified outcomes."""
+    from services.user_performance import user_performance
+    try:
+        days = max(1, min(int(request.args.get("days", 90)), 365))
+    except ValueError:
+        return jsonify({"error": "days must be a number"}), 400
+    entered_only = request.args.get("entered_only", "").lower() in ("1", "true", "yes")
+    return jsonify(user_performance(user_id, days=days, entered_only=entered_only))
+
+
 @app.route("/my/reviews/<int:review_id>/candles", methods=["GET"])
 @token_required
 def my_review_candles(user_id, review_id):
@@ -731,24 +743,111 @@ def analyze_confirmation_watch(user_id, watch_id):
     return jsonify({"message": msg, **data})
 
 
+@app.route("/my/preferences", methods=["GET", "PUT"])
+@token_required
+def my_preferences(user_id):
+    """Strategy, style, timeframe breakdown, confidence level and limits (shared with Telegram)."""
+    from engine.strictness import for_confidence
+    from services.shared_profile import get_preferences, set_preferences
+    if request.method == "PUT":
+        try:
+            prefs = set_preferences(user_id, request.get_json(silent=True) or {})
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
+    else:
+        prefs = get_preferences(user_id)
+    from engine.strictness import floor
+    from services.risk_controls import get_control
+    strict = for_confidence(prefs["min_confidence"])
+    return jsonify({
+        "preferences": prefs,
+        "strictness": strict.to_dict() if strict else None,
+        "limits": {
+            "max_risk_pct": get_control("max_risk_pct"),
+            "daily_loss_limit_pct": get_control("daily_loss_limit_pct"),
+            "max_trades_per_day": int(get_control("max_trades_per_day")),
+            "confidence_floor": round(floor() * 100),
+        },
+    })
+
+
+@app.route("/my/strictness", methods=["GET"])
+@token_required
+def my_strictness_preview(user_id):
+    """What a confidence level means, for the live slider label."""
+    from engine.strictness import floor, for_confidence
+    level = for_confidence(request.args.get("confidence", 55))
+    return jsonify({"strictness": level.to_dict(), "floor": round(floor() * 100)})
+
+
+@app.route("/my/trading-profile", methods=["GET", "PUT"])
+@token_required
+def my_trading_profile(user_id):
+    """Wallet balance + risk %, shared with the Telegram bot (/setbalance, /setrisk)."""
+    from services.shared_profile import get_trading_profile, set_balance, set_risk_pct
+    if request.method == "PUT":
+        data = request.get_json(silent=True) or {}
+        try:
+            if data.get("balance") not in (None, ""):
+                set_balance(user_id, float(data["balance"]))
+            if data.get("risk_pct") not in (None, ""):
+                set_risk_pct(user_id, float(data["risk_pct"]))
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
+    return jsonify(get_trading_profile(user_id))
+
+
+def _quota_request_error(exc):
+    return jsonify({"error": str(exc)}), getattr(exc, "code", 400)
+
+
+@app.route("/my/quota-requests", methods=["POST"])
+@token_required
+@limiter.limit("10 per hour")
+def create_quota_request(user_id):
+    """Ask an admin for more predictions. Body: {amount, reason?}"""
+    from services.quota_requests import QuotaRequestError, create_request
+    data = request.get_json(silent=True) or {}
+    try:
+        row = create_request(user_id, data.get("amount", 10), data.get("reason") or data.get("message"), "web")
+    except QuotaRequestError as exc:
+        return _quota_request_error(exc)
+    return jsonify({"message": "Request sent. You'll be notified when an admin decides.", "request": row}), 201
+
+
+@app.route("/my/quota-requests", methods=["GET"])
+@token_required
+def my_quota_requests(user_id):
+    from services.quota_requests import MAX_REQUEST_AMOUNT, list_for_user
+    from services.user_access import get_user
+    user = get_user(user_id)
+    return jsonify({
+        "requests": list_for_user(user_id),
+        "signals_remaining": user.signals_remaining if user else 0,
+        "max_amount": MAX_REQUEST_AMOUNT,
+    })
+
+
+@app.route("/my/quota-requests/<int:request_id>/cancel", methods=["POST"])
+@token_required
+def cancel_quota_request(user_id, request_id):
+    from services.quota_requests import QuotaRequestError, cancel_request
+    try:
+        return jsonify({"request": cancel_request(user_id, request_id)})
+    except QuotaRequestError as exc:
+        return _quota_request_error(exc)
+
+
 @app.route("/my/quota-request", methods=["POST"])
 @token_required
 def request_quota(user_id):
-    from services.notification_service import notify_quota_request, recent_quota_request_exists
-    from services.user_access import get_user
-    user = get_user(user_id)
-    if not user:
-        return jsonify({"error": "User not found"}), 404
-    if recent_quota_request_exists(user_id):
-        return jsonify({"error": "You already have a pending quota request. An admin will review it soon."}), 409
+    """Legacy endpoint (notification bell): creates a standard request."""
+    from services.quota_requests import QuotaRequestError, create_request
     data = request.get_json(silent=True) or {}
-    message = (data.get("message") or "").strip() or None
-    notify_quota_request(
-        user_id,
-        username=user.username,
-        message=message,
-        signals_remaining=user.signals_remaining,
-    )
+    try:
+        create_request(user_id, data.get("amount", 10), data.get("message"), "web")
+    except QuotaRequestError as exc:
+        return _quota_request_error(exc)
     return jsonify({"message": "Quota request sent to admin."})
 
 
@@ -767,9 +866,42 @@ def index():
         },
     })
 
+def _send_web_signal_to_telegram(user_id: int, result: dict) -> None:
+    """Copy a web trade signal (BUY/SELL or WAIT) to the user's linked Telegram chat."""
+    from utils.config import WEB_SIGNALS_TO_TELEGRAM
+    action = str((result.get("decision") or {}).get("action") or "").upper()
+    if not WEB_SIGNALS_TO_TELEGRAM or not (action.startswith(("BUY", "SELL")) or action == "WAIT_FOR_CONFIRMATION"):
+        return
+    try:
+        from services.shared_profile import get_preferences
+        if not get_preferences(user_id).get("web_signals_to_telegram", True):
+            return
+    except Exception:
+        pass
+
+    def _send():
+        try:
+            from services.core_api_client import format_signal_message
+            from services.notifier import notify_user
+            from utils.compliance import DISCLAIMER
+            text = "From your web analysis:\n\n" + format_signal_message(result)
+            if action == "WAIT_FOR_CONFIRMATION":
+                text += "\n\nWe'll message you here when this setup is ready to enter."
+            notify_user(user_id, f"{text}\n\n{DISCLAIMER}")
+        except Exception as exc:
+            log.warning("Could not copy web signal to Telegram for user %s: %s", user_id, exc)
+
+    threading.Thread(target=_send, name="web-signal-telegram", daemon=True).start()
+
+
 @app.route("/pairs", methods=["GET"])
 def list_pairs():
-    return jsonify({"pairs": get_supported_pairs(), "interval": INTERVAL})
+    """Pair catalog. ?sort=tradeable|alphabetic|majors|spread|volatility|popular"""
+    from services.pair_ranking import rank_pairs
+
+    ranked = rank_pairs(get_supported_pairs(), request.args.get("sort", "tradeable"))
+    ranked["interval"] = INTERVAL
+    return jsonify(ranked)
 
 
 @app.route("/calculator", methods=["POST"])
@@ -832,6 +964,54 @@ def _parse_strategy(data: dict) -> str:
         raise ValueError(str(exc)) from exc
 
 
+@app.route("/opportunities", methods=["POST"])
+@prediction_access_required
+@limiter.limit("40 per minute")
+def opportunities(user_id):
+    """Start (or poll) a background scan of the most tradeable pairs.
+
+    Returns {"status": "running", done, total} while it works and
+    {"status": "done", "result": {...}} when finished. Only starting a new scan costs
+    1 prediction (refunded if the scan fails); polling and fresh results are free.
+    """
+    from services.opportunities import job_key, job_status, start_scan_job
+    from services.shared_profile import get_trading_profile
+    from engine.confluence import normalize_strategy_mode
+
+    from services.shared_profile import get_preferences
+    from services.opportunities import scanning_blocked
+    blocked = scanning_blocked()
+    if blocked:
+        return jsonify({"error": blocked}), 503
+    data = request.get_json(silent=True) or {}
+    prefs = get_preferences(user_id)
+    try:
+        strategy = normalize_strategy_mode(data.get("strategy") or prefs["strategy"])
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    style = _parse_horizon({"horizon": data.get("horizon") or prefs["trading_style"]})
+    min_conf = float(data.get("min_confidence") or prefs["min_confidence"])
+    key = job_key(style, strategy, min_conf)
+    current = job_status(key)
+    if current and (current["status"] in ("running", "done") or data.get("poll")):
+        return jsonify(current)
+    if data.get("poll"):
+        return jsonify({"status": "none"})
+    ok, quota_msg = _check_and_decrement_quota(user_id)
+    if not ok:
+        return jsonify({"error": quota_msg}), 429
+    profile = get_trading_profile(user_id)
+    state = start_scan_job(style, strategy, balance=profile["balance"], risk_pct=profile["risk_pct"],
+                           min_confidence=min_conf, on_failure=lambda: increment_quota(user_id))
+    return jsonify({**state, "quota": quota_msg}), 202
+
+
+@app.route("/analysis/options", methods=["GET"])
+def analysis_options_route():
+    from engine.trading_style import analysis_options
+    return jsonify(analysis_options())
+
+
 @app.route("/analyze", methods=["POST"])
 @prediction_access_required
 def analyze(user_id):
@@ -848,8 +1028,16 @@ def analyze(user_id):
         symbol = _extract_symbol(data)
         # None -> the pipeline's default multi-timeframe stack (4H/1H/30m)
         interval = _parse_interval(data) if data.get("interval") else None
-        strategy = _parse_strategy(data)
-        horizon = _parse_horizon(data)
+        from services.shared_profile import analysis_kwargs
+        prefs_kw = analysis_kwargs(user_id, {
+            "strategy": data.get("strategy") or data.get("strategy_mode"),
+            "trading_style": data.get("horizon") or data.get("trading_style"),
+            **({"timeframes": data.get("timeframes")} if "timeframes" in data else {}),
+            "timeframe_mode": "custom" if data.get("timeframes") else (data.get("timeframe_mode") or None),
+            "min_confidence": data.get("min_confidence"),
+        })
+        strategy = _parse_strategy({"strategy": prefs_kw["strategy_mode"]})
+        horizon = _parse_horizon({"horizon": prefs_kw["trading_style"]})
     except ValueError as exc:
         return jsonify({"error": str(exc), "supported_intervals": supported_intervals()}), 400
 
@@ -857,16 +1045,50 @@ def analyze(user_id):
     if not ks_ok:
         return jsonify({"error": ks_msg, "code": "predictions_disabled"}), 403
 
+    fetch = bool(data.get("fetch", True))
+    mtf_flag = data.get("mtf")
+    try:
+        req_balance = float(data["balance"]) if data.get("balance") not in (None, "") else None
+        req_risk = float(data["risk_pct"]) if data.get("risk_pct") not in (None, "") else None
+    except (TypeError, ValueError):
+        return jsonify({"error": "balance and risk_pct must be numbers"}), 400
+    if (req_balance is not None and req_balance <= 0) or (
+        req_risk is not None and not 0 < req_risk <= 5
+    ):
+        return jsonify({"error": "balance must be > 0 and risk_pct between 0 and 5 (percent)"}), 400
+    timeframes = prefs_kw["timeframes"] if not interval else None
+    min_conf = prefs_kw["min_confidence"]
+    try:
+        min_conf = float(min_conf) if min_conf not in (None, "") else None
+    except (TypeError, ValueError):
+        return jsonify({"error": "min_confidence must be a number (percent)"}), 400
+    if timeframes is not None:
+        from engine.trading_style import custom_ladder
+        try:
+            custom_ladder(timeframes)
+        except (ValueError, AttributeError) as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    # Validate everything first: a rejected request never costs quota.
     ok, quota_msg = _check_and_decrement_quota(user_id)
     if not ok:
         return jsonify({"error": quota_msg}), 429
-    fetch = bool(data.get("fetch", True))
-    mtf_flag = data.get("mtf")
+    if req_balance is None or req_risk is None:
+        # Fall back to the wallet shared with the Telegram bot (/setbalance, /setrisk)
+        from services.shared_profile import get_trading_profile
+        profile = get_trading_profile(user_id)
+        req_balance = req_balance or profile["balance"]
+        req_risk = req_risk or profile["risk_pct"]
     try:
         result = predict_symbol(
             symbol, interval=interval, fetch=fetch, strategy_mode=strategy,
             mtf=bool(mtf_flag) if mtf_flag is not None else None,
             trading_style=horizon,
+            balance=req_balance,
+            risk_pct=req_risk,
+            user_id=user_id,
+            timeframes=timeframes,
+            min_confidence=min_conf,
         )
         decision = result.get("decision", {})
         from services.prediction_record import record_prediction_from_result
@@ -878,6 +1100,7 @@ def analyze(user_id):
         )
         result["review_id"] = review.id if review else None
         result["quota"] = quota_msg
+        _send_web_signal_to_telegram(user_id, result)
         return jsonify(result)
     except Exception as exc:
         increment_quota(user_id)
@@ -947,6 +1170,10 @@ def predict_stream(user_id, account_id):
                 symbol, interval=interval, strategy_mode=strategy, on_progress=on_progress,
                 mtf=bool(mtf_flag) if mtf_flag is not None else None,
                 trading_style=horizon,
+                balance=balance,
+                risk_pct=(float(risk_pct) * 100.0 if float(risk_pct) <= 0.05 else float(risk_pct)),
+                user_id=user_id,
+                account_id=account_id,
             )
             for u in updates:
                 yield u
@@ -1011,6 +1238,8 @@ def predict_stream(user_id, account_id):
                 take_profit=decision.get("take_profit"),
                 balance=balance,
                 risk_pct=pct,
+                user_id=user_id,
+                account_id=account_id,
             )
             result["position_sizing"] = sized
             if sized.get("action") == "NO_TRADE":

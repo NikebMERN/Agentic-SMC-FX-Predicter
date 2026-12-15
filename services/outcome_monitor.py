@@ -105,6 +105,11 @@ def run_cycle():
     outcomes = verify_due_outcomes()
     if outcomes:
         log.info("Verified %d signal outcome(s)", outcomes)
+        try:
+            from services.ops_alerts import check_abnormal_results
+            check_abnormal_results()
+        except Exception as exc:
+            log.warning("abnormal-results check failed: %s", exc)
 
     from services.confirmation_monitor import scan_watches
     confirmed = scan_watches()

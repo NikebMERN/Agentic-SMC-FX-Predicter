@@ -2,6 +2,12 @@
 """Shared prediction review creation for web API and Telegram bot."""
 from __future__ import annotations
 
+import os
+
+from utils.logger import get_logger
+
+log = get_logger("services.prediction_record")
+
 from services.prediction_review import NON_TRADE_ACTIONS, create_review, is_trade_signal
 
 
@@ -37,6 +43,13 @@ def _shadow_context(result: dict, decision: dict) -> tuple[bool, str | None, str
             if inferred:
                 return True, "risk_gate", inferred
     return False, None, None
+
+
+def _named_setup(result: dict) -> str | None:
+    setup = ((result.get("signal_v2") or {}).get("setup")) or {}
+    if isinstance(setup, dict) and setup.get("found"):
+        return setup.get("name")
+    return None
 
 
 def record_prediction_from_result(
@@ -76,6 +89,10 @@ def record_prediction_from_result(
             "final_pipeline_action": decision.get("action"),
             "is_shadow": is_shadow,
             "shadow_reason": shadow_reason,
+            # Context for comparable-history lookups (core/history/comparable.py)
+            "named_setup": _named_setup(result),
+            "session": (result.get("analysis_summary") or {}).get("killzone"),
+            "htf_bias": (result.get("analysis_summary") or {}).get("htf_bias"),
         },
         horizon=horizon,
         direction=decision.get("direction"),
@@ -103,7 +120,12 @@ def record_prediction_from_result(
         is_shadow=is_shadow,
         shadow_reason=shadow_reason,
     )
-    if review and user_id and not is_shadow:
+    if review and result.get("chart"):
+        save_chart(review.id, result["chart"])
+    # WAIT_FOR_CONFIRMATION is watched even when it is stored as a shadow (vetoed)
+    # record: the user is told when the setup confirms and is ready to enter.
+    waiting = str(decision.get("action") or "").upper() == "WAIT_FOR_CONFIRMATION"
+    if review and user_id and (waiting or not is_shadow):
         from services.confirmation_monitor import maybe_create_watch
         maybe_create_watch(user_id=user_id, review=review, result=result)
 
@@ -142,3 +164,31 @@ def _score_challenger_shadow(result: dict) -> None:
     except Exception:
         return
     predict_quality(bundle, features)
+
+
+def chart_path(review_id: int) -> str:
+    from services.prediction_review import SNAPSHOT_DIR
+    return os.path.join(SNAPSHOT_DIR, f"{int(review_id)}.chart.json")
+
+
+def save_chart(review_id: int, chart: dict) -> None:
+    """Persist the analysis chart so History can redraw exactly what the user saw."""
+    import json
+    try:
+        os.makedirs(os.path.dirname(chart_path(review_id)), exist_ok=True)
+        with open(chart_path(review_id), "w", encoding="utf-8") as fh:
+            json.dump(chart, fh, default=str)
+    except OSError as exc:
+        log.warning("Could not save chart for review %s: %s", review_id, exc)
+
+
+def load_chart(review_id: int) -> dict | None:
+    import json
+    path = chart_path(review_id)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None

@@ -21,6 +21,14 @@ os.environ["OANDA_API_KEY"] = ""
 os.environ["TELEGRAM_BOT_TOKEN"] = ""
 os.environ["FETCH_COOLDOWN_MINUTES"] = "0"
 os.environ["RATELIMIT_STORAGE_URI"] = "memory://"
+os.environ["TELEGRAM_ALLOWED_USER_IDS"] = ""
+# Signals logged during tests must never land in the real retraining log.
+import tempfile as _tempfile
+os.environ["SIGNAL_OUTCOME_LOG"] = os.path.join(
+    _tempfile.gettempdir(), f"smc_test_signal_outcomes_{os.getpid()}.jsonl"
+)
+os.environ["SPREAD_LOG_DIR"] = os.path.join(_tempfile.gettempdir(), f"smc_test_spreads_{os.getpid()}")
+os.environ["SCAN_JOB_DIR"] = os.path.join(_tempfile.gettempdir(), f"smc_test_scan_jobs_{os.getpid()}")
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 

@@ -105,6 +105,10 @@ SYMBOL = SUPPORTED_PAIRS[0] if SUPPORTED_PAIRS else "EURUSD"
 API_HOST = os.getenv("API_HOST", "0.0.0.0")
 API_PORT = int(os.getenv("API_PORT", "5000"))
 
+# Account balance assumed for position sizing when a request has no account
+# (CLI, public signal scans). Responses flag it as position_sizing.balance_assumed.
+DEFAULT_ACCOUNT_BALANCE = float(os.getenv("DEFAULT_ACCOUNT_BALANCE", "1000"))
+
 # Comma-separated origin whitelist for CORS. "*" allows everything —
 # fine for development, set your real frontend origin(s) in production.
 CORS_ORIGINS = [
@@ -157,6 +161,13 @@ if not DATABASE_URL:
 # Telegram Configuration
 # -----------------------------
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+# Copy trade/WAIT signals run on the web to the user's linked Telegram chat.
+WEB_SIGNALS_TO_TELEGRAM = os.getenv("WEB_SIGNALS_TO_TELEGRAM", "true").strip().lower() in {"1", "true", "yes", "on"}
+# Comma-separated Telegram user IDs allowed to use the bot. Empty = open to everyone.
+TELEGRAM_ALLOWED_USER_IDS = frozenset(
+    int(x) for x in os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").replace(" ", "").split(",")
+    if x.strip().lstrip("-").isdigit()
+)
 
 # Optional: TELEGRAM_PROXY_URL=socks5://127.0.0.1:1080 (see utils/telegram_http.py)
 

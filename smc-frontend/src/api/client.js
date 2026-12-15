@@ -47,7 +47,14 @@ export async function api(path, options = {}) {
   const token = getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  let res = await fetch(path, { ...options, headers });
+  let res;
+  try {
+    res = await fetch(path, { ...options, headers });
+  } catch {
+    const err = new Error("Cannot reach the server. Check your connection, or start the API (npm start).");
+    err.status = 0;
+    throw err;
+  }
   if (res.status === 401 && getRefreshToken()) {
     const newToken = await refreshAccessToken();
     if (newToken) {
@@ -60,7 +67,13 @@ export async function api(path, options = {}) {
 
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err = new Error(body.error || res.statusText);
+    let message = body.error || body.message;
+    if (!message && res.status === 404) {
+      message = "This feature isn't available on the running server. Restart the API so it loads the latest version.";
+    } else if (!message && res.status >= 502) {
+      message = "The API server is not running or not reachable. Start it with npm start.";
+    }
+    const err = new Error(message || res.statusText || `Request failed (${res.status})`);
     err.status = res.status;
     err.body = body;
     throw err;

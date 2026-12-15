@@ -58,6 +58,17 @@ def login_user(email: str, password: str):
         status = getattr(user, "status", "active" if user.is_active else "pending")
         if status == "banned" or (not user.is_active and status != "pending"):
             return None, "account_suspended"
+        if status == "pending":
+            # Admin approval was removed: accounts left pending from before are
+            # activated on their next login with the default trial quota.
+            user.status = "active"
+            user.is_active = True
+            if (user.signals_remaining or 0) <= 0:
+                user.signals_remaining = DEFAULT_SIGNALS_QUOTA
+            db.commit()
+            db.refresh(user)
+            status = "active"
+            log.info("Activated previously pending user %s on login", user.id)
         token = generate_token(user.id)
         refresh = generate_refresh_token(user.id)
         return {

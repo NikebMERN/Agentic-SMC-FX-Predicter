@@ -47,7 +47,62 @@ HORIZON_ALIASES = {
     "intraday": "intraday",
     "day": "intraday",
     "swing": "swing",
+    "daily": "swing",
+    "position": "swing",
 }
+
+# Order from highest to lowest timeframe, for validating custom breakdowns.
+TF_ORDER = ["daily", "240min", "60min", "30min", "15min", "5min", "1min"]
+LAYER_KEYS = ("bias", "structure", "entry", "execution")
+
+
+TF_ALIASES = {
+    "d": "daily", "d1": "daily", "1d": "daily", "day": "daily",
+    "h4": "240min", "4h": "240min", "240": "240min",
+    "h1": "60min", "1h": "60min", "60": "60min", "60m": "60min",
+    "m30": "30min", "30m": "30min", "30": "30min",
+    "m15": "15min", "15m": "15min", "15": "15min",
+    "m5": "5min", "5m": "5min", "5": "5min",
+    "m1": "1min", "1m": "1min", "1": "1min",
+}
+
+
+def normalize_breakdown(breakdown: dict | None) -> dict | None:
+    """Validated {bias, structure, entry, execution} with canonical timeframe names."""
+    ladder = custom_ladder(breakdown)
+    if not ladder:
+        return None
+    return {"bias": ladder["parent"][0], "structure": ladder["structure"][0],
+            "entry": ladder["setup"][0], "execution": ladder["execution"][0]}
+
+
+def custom_ladder(breakdown: dict | None) -> dict[str, list[str]] | None:
+    """Validate a user breakdown {bias, structure, entry, execution} into a ladder.
+
+    Raises ValueError with a readable message when a timeframe is unknown or the
+    breakdown is not top-down (each layer must be the same or a lower TF than
+    the one above it).
+    """
+    if not breakdown:
+        return None
+    tfs = {}
+    for key in LAYER_KEYS:
+        tf = str(breakdown.get(key) or "").strip().lower()
+        tf = TF_ALIASES.get(tf, tf)
+        if tf not in TF_ORDER:
+            raise ValueError(f"{key} timeframe must be one of {', '.join(TF_LABELS[t] for t in TF_ORDER)}")
+        tfs[key] = tf
+    ranks = [TF_ORDER.index(tfs[k]) for k in LAYER_KEYS]
+    if ranks != sorted(ranks):
+        raise ValueError("Timeframes must go from higher to lower: bias >= structure >= entry >= execution")
+    if tfs["bias"] == tfs["entry"]:
+        raise ValueError("Bias timeframe must be higher than the entry timeframe")
+    return {
+        "parent": [tfs["bias"]],
+        "structure": [tfs["structure"]],
+        "setup": [tfs["entry"]],
+        "execution": [tfs["execution"]],
+    }
 
 
 def _intraday_ladder_from_profile() -> dict[str, list[str]]:
@@ -131,3 +186,45 @@ def primary_structure_tf(style: str) -> str:
     lad = ladder_for(style)
     structure = lad.get("structure") or lad.get("parent") or ["15min"]
     return structure[0]
+
+
+STYLE_INFO = {
+    "scalping": {"label": "Scalp", "hold": "minutes to ~1 hour", "description": "Fast entries on 5M/1M inside a 1H/4H bias."},
+    "intraday": {"label": "Intraday", "hold": "1 to 4 hours", "description": "15M structure, 5M entries, closed the same session."},
+    "swing": {"label": "Daily / swing", "hold": "1 to 5 days", "description": "Daily/4H bias, 1H setups, 30M/15M entries."},
+}
+
+STRATEGY_INFO = {
+    "both": {"label": "SMC + ICT", "description": "Structure, liquidity and PD arrays plus ICT timing (kill zones, OTE, silver bullet)."},
+    "smc": {"label": "SMC only", "description": "Market structure, order blocks, FVGs and liquidity sweeps. No session timing."},
+    "ict": {"label": "ICT only", "description": "Kill zones, OTE, premium/discount and the ICT entry models."},
+}
+
+
+def analysis_options() -> dict:
+    """Everything a client needs to render the strategy / style / timeframe pickers."""
+    styles = []
+    for key in ("scalping", "intraday", "swing"):
+        lad = ladder_for(key)
+        styles.append({
+            "value": key,
+            **STYLE_INFO[key],
+            "ladder": {
+                "bias": lad["parent"][0],
+                "structure": (lad.get("structure") or lad["parent"])[0],
+                "entry": lad["setup"][0],
+                "execution": (lad.get("execution") or lad["setup"])[0],
+            },
+            "timeframes": timeframe_labels(key),
+        })
+    return {
+        "styles": styles,
+        "strategies": [{"value": k, **v} for k, v in STRATEGY_INFO.items()],
+        "timeframes": [{"value": tf, "label": TF_LABELS[tf]} for tf in TF_ORDER],
+        "layers": [
+            {"key": "bias", "label": "Bias", "help": "Higher-timeframe direction (where price is drawn)."},
+            {"key": "structure", "label": "Structure", "help": "Swings, BOS/CHoCH and liquidity pools."},
+            {"key": "entry", "label": "Entry", "help": "Setup detection: OB, FVG, breaker, sweep."},
+            {"key": "execution", "label": "Execution", "help": "Lower-TF confirmation before entering."},
+        ],
+    }

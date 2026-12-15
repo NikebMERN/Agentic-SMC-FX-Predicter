@@ -20,6 +20,8 @@ export default function DashboardPage() {
   const [data, setData] = useState(null);
   const [analytics, setAnalytics] = useState(null);
   const [system, setSystem] = useState(null);
+  const [risk, setRisk] = useState(null);
+  const [pendingQuota, setPendingQuota] = useState(0);
   const [error, setError] = useState("");
   const [showAllPairs, setShowAllPairs] = useState(true);
   const [showAllBacktests, setShowAllBacktests] = useState(false);
@@ -36,6 +38,10 @@ export default function DashboardPage() {
         setSystem(health);
       })
       .catch((e) => setError(e.message));
+    api("/risk-controls").then(setRisk).catch(() => setRisk(null));
+    api("/quota-requests?status=pending")
+      .then((d) => setPendingQuota((d.requests || []).length))
+      .catch(() => {});
   }, []);
 
   if (error) return <PageAlerts error={error} />;
@@ -71,6 +77,35 @@ export default function DashboardPage() {
     <div>
       <h1 className="mb-1 text-lg font-semibold">Dashboard</h1>
       <p className="mb-4 text-xs text-[#8b949e]">Server {data.server_time} · interval {data.interval}</p>
+      {risk && (
+        <div
+          className={`mb-4 flex flex-wrap items-center gap-x-6 gap-y-2 rounded-lg border p-4 text-sm ${
+            risk.kill_switch.predictions_enabled ? "border-[#30363d] bg-[#161b22]" : "border-[#da3633] bg-[#3d1d20]"
+          }`}
+        >
+          <span className="font-medium">
+            {risk.kill_switch.predictions_enabled ? "Predictions ON" : "KILL SWITCH ACTIVE: predictions OFF"}
+          </span>
+          {risk.controls
+            .filter((c) => ["max_risk_pct", "daily_loss_limit_pct", "max_trades_per_day", "min_final_confidence"].includes(c.key))
+            .map((c) => (
+              <span key={c.key} className="text-xs text-[#8b949e]">
+                {c.label}: <span className="text-[#e6edf3]">{Math.round(c.value * (c.scale || 1) * 100) / 100} {c.unit}</span>
+              </span>
+            ))}
+          {risk.kill_switch.disabled_pairs.length > 0 && (
+            <span className="text-xs text-[#d29922]">Disabled: {risk.kill_switch.disabled_pairs.join(", ")}</span>
+          )}
+          <span className="ml-auto flex gap-3 text-xs">
+            {pendingQuota > 0 && (
+              <Link to="/quota-requests" className="text-[#d29922] hover:underline">
+                {pendingQuota} quota request(s) waiting
+              </Link>
+            )}
+            <Link to="/risk-controls" className="text-[#2f81f7] hover:underline">Risk controls →</Link>
+          </span>
+        </div>
+      )}
       <div className="mb-6 grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
         {[["Users", s.users], ["Accounts", s.accounts], ["Signals", s.signals], ["Trades", s.trades], ["Open trades", s.open_trades], ["Models", h.models_on_disk]].map(([k, v]) => (
           <div key={k} className="rounded-lg border border-[#30363d] bg-[#161b22] p-4">

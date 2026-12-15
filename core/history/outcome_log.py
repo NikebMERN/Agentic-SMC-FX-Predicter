@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,12 @@ from utils.logger import get_logger
 
 log = get_logger("core.history.outcome_log")
 
-_LOCAL_LOG = Path(__file__).resolve().parent.parent.parent / "data" / "signal_outcomes.jsonl"
+# SIGNAL_OUTCOME_LOG overrides the location (tests point it at a temp file so they
+# never feed fake signals into retraining data).
+_LOCAL_LOG = Path(
+    os.getenv("SIGNAL_OUTCOME_LOG")
+    or Path(__file__).resolve().parent.parent.parent / "data" / "signal_outcomes.jsonl"
+)
 
 
 def log_signal_features(result: dict) -> None:

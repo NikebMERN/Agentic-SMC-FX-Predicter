@@ -7,6 +7,7 @@ const LoginPage = lazy(() => import("./pages/LoginPage.jsx"));
 const DashboardPage = lazy(() => import("./pages/DashboardPage.jsx"));
 const UsersPage = lazy(() => import("./pages/UsersPage.jsx"));
 const UserDetailPage = lazy(() => import("./pages/UserDetailPage.jsx"));
+const QuotaRequestsPage = lazy(() => import("./pages/QuotaRequestsPage.jsx"));
 const SignalsPage = lazy(() => import("./pages/SignalsPage.jsx"));
 const TradesPage = lazy(() => import("./pages/TradesPage.jsx"));
 const ModelsPage = lazy(() => import("./pages/ModelsPage.jsx"));
@@ -20,6 +21,7 @@ const TrainingRecordsPage = lazy(() => import("./pages/TrainingRecordsPage.jsx")
 const AuditPage = lazy(() => import("./pages/AuditPage.jsx"));
 const PerformancePage = lazy(() => import("./pages/PerformancePage.jsx"));
 const OperationsPage = lazy(() => import("./pages/OperationsPage.jsx"));
+const RiskControlsPage = lazy(() => import("./pages/RiskControlsPage.jsx"));
 
 export default function App() {
   return (
@@ -31,6 +33,7 @@ export default function App() {
           <Route path="/dashboard" element={<DashboardPage />} />
           <Route path="/users" element={<UsersPage />} />
           <Route path="/users/:id" element={<UserDetailPage />} />
+          <Route path="/quota-requests" element={<QuotaRequestsPage />} />
           <Route path="/signals" element={<SignalsPage />} />
           <Route path="/trades" element={<TradesPage />} />
           <Route path="/models" element={<ModelsPage />} />
@@ -44,6 +47,7 @@ export default function App() {
           <Route path="/audit" element={<AuditPage />} />
           <Route path="/performance" element={<PerformancePage />} />
           <Route path="/operations" element={<OperationsPage />} />
+          <Route path="/risk-controls" element={<RiskControlsPage />} />
         </Route>
       </Route>
       <Route path="/" element={<Navigate to="/dashboard" replace />} />

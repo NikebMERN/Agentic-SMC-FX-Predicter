@@ -1,0 +1,15 @@
+{
+  "name": "smartflow-local",
+  "private": true,
+  "description": "Shortcuts for running SmartFlow locally. npm start = API (:10000) + user app (:5173) + admin (:5174) with safe local settings.",
+  "scripts": {
+    "start": "powershell -NoProfile -ExecutionPolicy Bypass -File start-local.ps1 start --no-build",
+    "start:build": "powershell -NoProfile -ExecutionPolicy Bypass -File start-local.ps1 start",
+    "api": "powershell -NoProfile -ExecutionPolicy Bypass -File start-local.ps1 api --no-background",
+    "bot": "powershell -NoProfile -ExecutionPolicy Bypass -File start-local.ps1 bot",
+    "predict": "powershell -NoProfile -ExecutionPolicy Bypass -File start-local.ps1 predict",
+    "backtest": "powershell -NoProfile -ExecutionPolicy Bypass -File start-local.ps1 backtest",
+    "test": "powershell -NoProfile -ExecutionPolicy Bypass -File start-local.ps1 test",
+    "prod": "powershell -NoProfile -ExecutionPolicy Bypass -File start-local.ps1 start --no-build -Production"
+  }
+}

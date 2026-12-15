@@ -47,3 +47,4 @@ model/*_*/
 model/versions/
 model/artifacts/
 data/signal_outcomes.jsonl
+data/spreads/

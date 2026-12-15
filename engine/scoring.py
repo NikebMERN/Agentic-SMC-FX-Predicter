@@ -202,8 +202,13 @@ def compute_decision(
     spread_ok: bool = True,
     data_valid: bool = True,
     thresholds: SmcIctThresholds | None = None,
+    strictness=None,
 ) -> dict:
-    """Score-based decision: BUY_BIAS / SELL_BIAS / WAIT / NO_TRADE."""
+    """Score-based decision: BUY_BIAS / SELL_BIAS / WAIT / NO_TRADE.
+
+    `strictness` (engine.strictness.Strictness) applies the user's confidence
+    level: it may relax a limited number of soft rules or tighten RR/execution.
+    """
     mode = normalize_strategy_mode(strategy_mode)
     symbol = analysis["symbol"]
     interval = analysis.get("interval", "60min")
@@ -248,6 +253,8 @@ def compute_decision(
     min_wait = decision_cfg.score_no_trade_below
     min_bias = decision_cfg.score_bias_minimum
     min_rr = min_risk_reward_for_style(thresholds, trading_style)
+    if strictness is not None and strictness.min_rr:
+        min_rr = max(min_rr, strictness.min_rr)
     min_conf_bias = decision_cfg.min_confidence_for_bias
     min_conf_strong = decision_cfg.min_confidence_for_strong_bias
 
@@ -296,6 +303,8 @@ def compute_decision(
     final_confidence = rule_confidence
 
     min_final = settings.get_float("min_final_confidence", 0.55)
+    if strictness is not None:
+        min_final = strictness.min_confidence
     if final_confidence < min_final:
         vetoes.append(f"VETO: confidence {final_confidence:.0%} below {min_final:.0%}")
 
@@ -339,6 +348,24 @@ def compute_decision(
     confirmation = execution_confirmation(analysis, direction, max_bars=8)
     execution_ok = bool(analysis.get("execution_confirmed", False) or confirmation["confirmed"])
 
+    # User strictness: relax a bounded number of soft rules (never safety rules).
+    relaxed_rules: list[str] = []
+    if strictness is not None and vetoes and strictness.max_relaxed_rules > 0:
+        from engine.strictness import PENALTY_PER_RELAXED_RULE, split_vetoes
+        hard, soft = split_vetoes(vetoes, levels.get("risk_reward"))
+        penalised = final_confidence - PENALTY_PER_RELAXED_RULE * len(soft)
+        if not hard and 0 < len(soft) <= strictness.max_relaxed_rules and penalised >= min_final:
+            relaxed_rules = [v.replace("VETO: ", "") for v in soft]
+            vetoes = []
+            narrative_ok = True
+            reasoning.append(
+                f"{strictness.level.replace('_', ' ').title()} mode: relaxed {len(soft)} rule(s): "
+                + "; ".join(relaxed_rules)
+            )
+    if strictness is not None and not strictness.require_execution and not execution_ok:
+        execution_ok = True
+        reasoning.append("Lower-TF confirmation skipped (very aggressive mode)")
+
     # Decision bands
     if vetoes or total_score < min_wait:
         if total_score >= min_wait * 0.8 and _detect_wait_setup(analysis, votes, direction, vetoes):
@@ -365,6 +392,9 @@ def compute_decision(
             final_confidence = max(final_confidence, min_conf_strong)
         elif total_score >= min_bias:
             final_confidence = max(final_confidence, min_conf_bias)
+    if relaxed_rules:
+        from engine.strictness import PENALTY_PER_RELAXED_RULE
+        final_confidence -= PENALTY_PER_RELAXED_RULE * len(relaxed_rules)
 
     component_scores = {
         "htf_bias": components["htf_bias"] * 5,
@@ -403,5 +433,7 @@ def compute_decision(
         "higher_timeframe_bias": analysis.get("higher_timeframe_bias"),
         "market_trend": _trend_label(analysis),
         "institutional_confirmation": confirmation,
+        "relaxed_rules": relaxed_rules,
+        "strictness": strictness.to_dict() if strictness is not None else None,
         **levels,
     }

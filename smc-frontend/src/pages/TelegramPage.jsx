@@ -26,7 +26,7 @@ export default function TelegramPage() {
       <div className="mb-6 rounded-lg border border-slate-700 bg-slate-900 p-4 text-sm text-slate-300">
         <p className="mb-2">
           <strong>New:</strong> sending <code className="text-sky-300">/start</code> to the bot automatically
-          registers your Telegram as a platform account (pending admin approval).
+          registers your Telegram as a platform account.
         </p>
         <p>
           If you registered on the web first, generate a link code below and send{" "}

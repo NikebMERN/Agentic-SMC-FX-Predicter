@@ -60,8 +60,15 @@ def analyze_pair(
     trading_style: str = "intraday",
     fetch: bool = True,
     token: str | None = None,
+    balance: float | None = None,
+    risk_pct: float | None = None,
+    timeframes: dict | None = None,
+    min_confidence: float | None = None,
 ) -> dict:
-    """Prefer HTTP API; fall back to in-process pipeline if API unreachable."""
+    """Prefer HTTP API; fall back to in-process pipeline if API unreachable.
+
+    balance / risk_pct (percent points) size the position for the caller's account.
+    """
     payload = {
         "pair": pair,
         "symbol": pair,
@@ -69,6 +76,14 @@ def analyze_pair(
         "trading_style": trading_style,
         "fetch": fetch,
     }
+    if balance:
+        payload["balance"] = balance
+    if risk_pct:
+        payload["risk_pct"] = risk_pct
+    if timeframes:
+        payload["timeframes"] = timeframes
+    if min_confidence is not None:
+        payload["min_confidence"] = min_confidence
     try:
         return _request("POST", "/analyze", body=payload, token=token)
     except Exception:
@@ -79,7 +94,31 @@ def analyze_pair(
             fetch=fetch,
             strategy_mode=strategy,
             trading_style=trading_style,
+            balance=balance,
+            risk_pct=risk_pct,
+            timeframes=timeframes,
+            min_confidence=min_confidence,
         )
+
+
+def format_waiting_for(result: dict) -> list[str]:
+    """Plain-text 'what we are waiting for' block plus the pending-order plan."""
+    wait = result.get("waiting_for") or {}
+    if not wait:
+        return []
+    lines = [f"WAITING FOR ({wait.get('direction', '')}):"]
+    for c in (wait.get("conditions") or [])[:5]:
+        detail = f": {c['detail']}" if c.get("detail") else ""
+        lines.append(f"  - {c.get('label') or c.get('type')}{detail}")
+    for r in (wait.get("other_reasons") or [])[:3]:
+        lines.append(f"  - {r}")
+    plan = wait.get("limit_plan") or {}
+    if plan.get("acceptable"):
+        lines.append(
+            f"Enter now instead: {plan['order']} @ {plan['entry']} SL {plan['stop_loss']} "
+            f"TP {plan['take_profit']} (RR {plan['risk_reward']}, valid ~{plan.get('valid_hours', 4)}h)"
+        )
+    return lines
 
 
 def format_signal_message(result: dict) -> str:
@@ -97,6 +136,13 @@ def format_signal_message(result: dict) -> str:
     plan = (signal.get("plan") if isinstance(signal, dict) else None) or pred.get("plan")
     news = (signal.get("news") if isinstance(signal, dict) else None) or pred.get("news") or {}
     lines = [base, ""]
+    decision = result.get("decision") or {}
+    strict = decision.get("strictness") or {}
+    if strict.get("level"):
+        lines.append(f"Rules: {strict['level'].replace('_', ' ')} (min confidence {round(strict.get('min_confidence', 0) * 100)}%)")
+    if decision.get("relaxed_rules"):
+        lines.append("HIGHER RISK - relaxed by your confidence setting: " + "; ".join(decision["relaxed_rules"]))
+    lines.extend(format_waiting_for(result))
     if setup and setup.get("found"):
         lines.append(
             f"Setup: {setup.get('name')} ({setup.get('direction')}) "
@@ -116,7 +162,14 @@ def format_signal_message(result: dict) -> str:
             f"TP1={plan.get('tp1')} TP2={plan.get('tp2')} "
             f"lot={plan.get('lot_size')} RR={plan.get('rr')}"
         )
-    if news.get("risk") and news.get("risk") != "low":
+    if news.get("risk") == "not_checked":
+        lines.append("Fundamentals unavailable: news NOT checked (no news source configured)")
+    elif news.get("unavailable"):
+        lines.append("Fundamentals unavailable: news source failed, calendar NOT checked")
+    elif news.get("risk") and news.get("risk") != "low":
         lines.append(f"News warning: risk={news.get('risk')} items={len(news.get('items') or [])}")
+    sentiment = (signal.get("sentiment") if isinstance(signal, dict) else None) or {}
+    if sentiment.get("note"):
+        lines.append(f"Sentiment: {sentiment['note']}")
     lines.append("Not financial advice — probabilistic signals only.")
     return "\n".join(lines)

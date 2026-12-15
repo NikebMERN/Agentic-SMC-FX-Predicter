@@ -479,7 +479,11 @@ def _stop_and_target(analysis: dict, direction: str, decimals: int) -> dict:
 
     pip = 0.01 if symbol.upper().endswith("JPY") else 0.0001
     min_pips = settings.get_float("sl_min_pips", SL_MIN_PIPS_DEFAULT)
-    stop_dist = max(stop_dist, 0.5 * atr_val, min_pips * pip)  # never inside noise/spread
+    spread_pips = float(analysis.get("spread_pips") or 0.0)
+    # Exits fill on the far side of the spread: widen the structural stop by
+    # the spread and never let it sit inside 3x spread (noise).
+    stop_dist += spread_pips * pip
+    stop_dist = max(stop_dist, 0.5 * atr_val, min_pips * pip, 3.0 * spread_pips * pip)
     stop_basis = "structure"
     stop_exceeds_cap = stop_dist > sl_cap
     if stop_exceeds_cap:
@@ -575,6 +579,7 @@ def decide(
     spread_ok: bool = True,
     data_valid: bool = True,
     thresholds=None,
+    strictness=None,
 ) -> dict:
     """Aggregate both strategies (and the ML view) into one decision."""
     from engine.scoring import compute_decision
@@ -585,6 +590,7 @@ def decide(
         spread_ok=spread_ok,
         data_valid=data_valid,
         thresholds=thresholds,
+        strictness=strictness,
     )
 
 

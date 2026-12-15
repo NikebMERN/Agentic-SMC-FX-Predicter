@@ -79,6 +79,16 @@ def _compute_htf_bias(symbol: str, interval: str, fetch: bool) -> dict | None:
         return None
 
 
+def _live_spread_pips(symbol: str) -> float | None:
+    """Current OANDA bid/ask spread in pips, or None if pricing is unavailable."""
+    try:
+        from services.market_pricing import get_live_spread_pips
+        return get_live_spread_pips(symbol)
+    except Exception as exc:
+        log.debug("live spread unavailable for %s: %s", symbol, exc)
+        return None
+
+
 def predict_symbol(
     symbol: str,
     interval: str | None = None,
@@ -87,6 +97,12 @@ def predict_symbol(
     on_progress: ProgressFn | None = None,
     mtf: bool | None = None,
     trading_style: str = "intraday",
+    balance: float | None = None,
+    risk_pct: float | None = None,
+    user_id: int | None = None,
+    account_id: int | None = None,
+    timeframes: dict | None = None,
+    min_confidence: float | None = None,
 ) -> dict:
     """Full fetch -> analyze -> train -> decide cycle for one pair.
 
@@ -94,6 +110,10 @@ def predict_symbol(
     trading_style (scalping / intraday / swing).
     Passing an explicit non-default interval (or mtf=False) runs the
     single-timeframe analysis on that interval instead.
+
+    balance / risk_pct size the position for the caller's account. When balance is
+    omitted, DEFAULT_ACCOUNT_BALANCE is used and position_sizing.balance_assumed is True.
+    user_id / account_id scope the per-day trade limits to that user.
     """
     from engine.trading_style import normalize_trading_style, primary_entry_tf
 
@@ -101,12 +121,29 @@ def predict_symbol(
     from engine.confluence import normalize_strategy_mode
     strategy_mode = normalize_strategy_mode(strategy_mode)
     style = normalize_trading_style(trading_style)
+    from engine.trading_style import custom_ladder
+    ladder = custom_ladder(timeframes)  # ValueError on an invalid breakdown
+    if ladder:
+        mtf = True
+        interval = ladder["setup"][0]
     if mtf is None:
         mtf = interval in (None, "", "30min", primary_entry_tf(style))
     interval = interval or primary_entry_tf(style)
     lock_key = f"{symbol}_mtf_{style}" if mtf else f"{symbol}_{interval}"
+    if ladder:
+        lock_key = f"{symbol}_custom_{'_'.join(t[0] for t in ladder.values())}"
     with _lock_for(lock_key):
-        return _predict_locked(symbol, interval, fetch, strategy_mode, on_progress, mtf, style)
+        return _predict_locked(
+            symbol, interval, fetch, strategy_mode, on_progress, mtf, style,
+            account={
+                "balance": balance,
+                "risk_pct": risk_pct,
+                "user_id": user_id,
+                "account_id": account_id,
+                "min_confidence": min_confidence,
+            },
+            ladder=ladder,
+        )
 
 
 def _predict_locked(
@@ -117,7 +154,14 @@ def _predict_locked(
     on_progress: ProgressFn | None,
     mtf: bool,
     trading_style: str = "intraday",
+    account: dict | None = None,
+    ladder: dict | None = None,
 ) -> dict:
+    from utils.config import DEFAULT_ACCOUNT_BALANCE
+
+    account = account or {}
+    balance_assumed = not account.get("balance")
+    account_balance = float(account.get("balance") or DEFAULT_ACCOUNT_BALANCE)
 
     def progress(stage: str, message: str):
         log.info("[%s] %s: %s", symbol, stage, message)
@@ -175,7 +219,7 @@ def _predict_locked(
     if mtf:
         from engine.topdown import topdown_analyze
         progress("fetch", f"Top-down analysis for {symbol} ({style}): {' -> '.join(timeframe_labels(style))}...")
-        stack = topdown_analyze(symbol, fetch, trading_style=style, progress=progress)
+        stack = topdown_analyze(symbol, fetch, trading_style=style, progress=progress, ladder=ladder)
         analysis = stack["analysis"]
         df = stack["entry_df"]
         source = stack["source"]
@@ -199,6 +243,23 @@ def _predict_locked(
             progress("analyze", f"HTF bias: {htf_bias['direction']} ({htf_bias['interval']})")
         analysis["trading_style"] = style
 
+    # Live broker spread (OANDA pricing) feeds the spread gate, SL floor and costs.
+    live_spread = _live_spread_pips(symbol)
+    if live_spread is not None:
+        analysis["spread_pips"] = live_spread
+        analysis["spread_source"] = "oanda_live"
+        try:
+            from config.smc_ict_thresholds import pair_tier
+            from schemas.threshold_schema import max_spread_pips_for_pair
+            max_spread = max_spread_pips_for_pair(thresholds, pair_tier(symbol))
+            if live_spread > max_spread:
+                spread_ok = False
+                progress("data", f"Live spread {live_spread} pips exceeds max {max_spread} pips")
+        except Exception as exc:
+            log.debug("spread threshold check skipped: %s", exc)
+    else:
+        analysis.setdefault("spread_source", "typical_estimate")
+
     validation = validate_candles(df, symbol, interval, thresholds=thresholds, trading_style=style)
     data_valid = validation["valid"]
     if validation["warnings"]:
@@ -211,9 +272,12 @@ def _predict_locked(
     ml_mode = (runtime_settings.get("ml_mode", "active") or "active").lower()
 
     progress("decide", f"Aggregating confluence ({strategy_mode}) into a decision...")
+    from engine.strictness import for_confidence
+    strictness = for_confidence(account.get("min_confidence"))
     decision = confluence.decide(
         analysis, None, strategy_mode=strategy_mode,
         spread_ok=spread_ok, data_valid=data_valid, thresholds=thresholds,
+        strictness=strictness,
     )
 
     # Named SMC/ICT setup library (core/) — soft preference + API enrichment
@@ -234,6 +298,7 @@ def _predict_locked(
             analysis, decision,
             mtf_ctx=mtf_context,
             strategy_mode=strategy_mode,
+            balance=account_balance,
             setups=named_setups,
         )
         decision = dict(decision)
@@ -302,6 +367,14 @@ def _predict_locked(
         for col, val in last_feats.items()
     }
 
+    from engine.chart_overlays import build_chart, build_waiting_for
+    try:
+        waiting_for = build_waiting_for(analysis, decision, symbol)
+        chart = build_chart(analysis, decision, symbol, interval, waiting_for=waiting_for)
+    except Exception as exc:
+        log.warning("chart overlay build failed for %s: %s", symbol, exc)
+        waiting_for, chart = None, None
+
     candle_snapshot = []
     for ts, row in df.tail(50).iterrows():
         candle_snapshot.append({
@@ -322,9 +395,10 @@ def _predict_locked(
             from engine.risk_calc import pip_calculator
             from config.trade_profile import get_profile
             profile = get_profile(style)
+            account_risk_pct = float(account.get("risk_pct") or profile.risk_pct)
             calculator = pip_calculator(
                 symbol, decision["entry"], decision["stop_loss"], decision["take_profit"],
-                balance=1000.0, risk_pct=profile.risk_pct,
+                balance=account_balance, risk_pct=account_risk_pct,
             )
             from services.risk import size_trade
             position_sizing = size_trade(
@@ -332,9 +406,12 @@ def _predict_locked(
                 entry=decision["entry"],
                 stop_loss=decision["stop_loss"],
                 take_profit=decision["take_profit"],
-                balance=1000.0,
-                risk_pct=profile.risk_pct,
+                balance=account_balance,
+                risk_pct=account_risk_pct,
+                user_id=account.get("user_id"),
+                account_id=account.get("account_id"),
             )
+            position_sizing["balance_assumed"] = balance_assumed
             if position_sizing.get("action") == "NO_TRADE":
                 decision = dict(decision)
                 decision["action"] = "NO_TRADE"
@@ -360,6 +437,9 @@ def _predict_locked(
         "mtf": mtf_context,
         "prediction": prediction,
         "validation": validation,
+        "live_spread_pips": live_spread,
+        "spread_source": analysis.get("spread_source"),
+        "timezone": "UTC (generated_at, last_candle_utc); candle analysis clock is New York for ICT kill zones",
         "calculator": calculator,
         "position_sizing": position_sizing,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -370,6 +450,8 @@ def _predict_locked(
         "decision": decision,
         "structured_signals": structured_signals,
         "candle_snapshot": candle_snapshot,
+        "chart": chart,
+        "waiting_for": waiting_for,
         "feature_snapshot": feature_snapshot,
         "meta_feature_snapshot": meta_snapshot,
         "ml": {

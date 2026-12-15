@@ -4,6 +4,7 @@ import { api } from "../api/client.js";
 import { useAuth } from "../context/auth.js";
 import ApprovedRoute from "../components/ApprovedRoute.jsx";
 import MarketChart from "../components/MarketChart.jsx";
+import AnalysisChart from "../components/AnalysisChart.jsx";
 import TradeEntryFeedback from "../components/TradeEntryFeedback.jsx";
 import { isTradeAction } from "../utils/tradeActions.js";
 
@@ -64,7 +65,11 @@ function DecisionSummary({ result, waitReason, confirmationReason }) {
           </div>
         </div>
       )}
-      {result?.candle_snapshot?.length > 0 && (
+      {result?.chart ? (
+        <div className="mt-3">
+          <AnalysisChart chart={result.chart} height={380} />
+        </div>
+      ) : result?.candle_snapshot?.length > 0 && (
         <div className="mt-3 rounded border border-slate-700 bg-slate-950/60 p-3">
           <MarketChart
             pair={result.symbol}

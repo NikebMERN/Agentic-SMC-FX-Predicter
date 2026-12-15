@@ -20,7 +20,7 @@ def test_news_provider_none():
 def test_evaluate_news_low_by_default():
     clear_events()
     assessment = evaluate_news("EURUSD", "bullish", provider_name="none")
-    assert assessment.risk in ("low", "medium", "high", "block")
+    assert assessment.risk in ("not_checked", "medium", "high", "block")
     assert isinstance(assessment.items, list)
 
 
@@ -32,7 +32,7 @@ def test_evaluate_news_blocks_near_high_impact():
     ])
     assessment = evaluate_news("EURUSD", "bullish", now=now, provider_name="none")
     # Hook may mark near/block depending on news_filter thresholds
-    assert assessment.risk in ("low", "medium", "high", "block")
+    assert assessment.risk in ("not_checked", "medium", "high", "block")
 
 
 def test_risk_pct_tiers():
