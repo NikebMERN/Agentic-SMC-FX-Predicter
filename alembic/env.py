@@ -1,7 +1,6 @@
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
 
 from db.session import Base, DATABASE_URL
 import db.models  # noqa: F401
@@ -29,11 +28,11 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    connectable = engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
-        poolclass=pool.NullPool,
-    )
+    # Same engine as the app: keeps its TLS settings (ssl-mode=VERIFY_IDENTITY / REQUIRED),
+    # which hosted MySQL such as TiDB Cloud requires. A bare URL engine would connect
+    # without TLS and be refused.
+    from db.session import engine as connectable
+
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
         with context.begin_transaction():

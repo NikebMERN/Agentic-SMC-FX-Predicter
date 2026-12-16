@@ -33,6 +33,21 @@ services:
         value: "false"
       - key: MODEL_ARTIFACT_DIR
         value: /app/model
+      # The API runs analyses, scans and the live chart itself: it needs price data.
+      - key: OANDA_API_KEY
+        sync: false
+      - key: OANDA_ENV
+        value: practice
+      - key: ALPHA_VANTAGE_API_KEY
+        sync: false
+      # Sends web signals and alerts to linked Telegram chats. Polling stays in
+      # smartflow-telegram only (TELEGRAM_BOT_ENABLED=false here).
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_BOT_ENABLED
+        value: "false"
+      - key: WEB_SIGNALS_TO_TELEGRAM
+        value: "true"
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY

@@ -570,7 +570,7 @@ def production_config_issues(role: str | None = None) -> list[str]:
 
     role = (role or os.getenv("SERVICE_ROLE") or "all").lower()
     validate_api = role in {"all", "api", "web"}
-    validate_market_data = role in {"all", "ai-worker", "worker", "scheduler"}
+    validate_market_data = role in {"all", "api", "web", "ai-worker", "worker", "scheduler"}
     issues: list[str] = []
     if not SECRET_KEY or SECRET_KEY == "change-me":
         issues.append("SECRET_KEY is missing or unsafe.")

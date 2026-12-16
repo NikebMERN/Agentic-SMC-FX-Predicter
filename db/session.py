@@ -20,7 +20,14 @@ def get_db():
 # Engine (MySQL in production; sqlite supported for dev/tests via DATABASE_URL)
 _connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
 if DATABASE_URL.startswith("mysql+pymysql://") and DATABASE_SSL_MODE:
-    if DATABASE_SSL_MODE not in {"disabled", "disable", "false", "0"}:
+    _mode = DATABASE_SSL_MODE.replace("_", "-")
+    if _mode in {"verify-identity", "verify-ca", "verify"}:
+        # Encrypted AND the server certificate is checked (public CA bundle): use this for
+        # TiDB Cloud and other hosts with a normal certificate.
+        import certifi
+        _connect_args["ssl"] = {"ca": certifi.where(), "check_hostname": _mode != "verify-ca"}
+    elif _mode not in {"disabled", "disable", "false", "0"}:
+        # ssl-mode=REQUIRED: encrypted, certificate not checked (hosts with a private CA).
         _connect_args["ssl"] = {"verify_mode": "none"}
 _engine_options = {
     "echo": False,

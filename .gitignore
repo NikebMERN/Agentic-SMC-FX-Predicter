@@ -48,3 +48,7 @@ model/versions/
 model/artifacts/
 data/signal_outcomes.jsonl
 data/spreads/
+
+# Runtime market data and snapshots: fetched/created at run time, never needed in git or the image
+data/*
+!data/.gitkeep

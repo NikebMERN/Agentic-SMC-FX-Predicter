@@ -1763,7 +1763,14 @@ def admin_backtest(admin_id):
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     try:
-        df, _ = get_data(symbol, INTERVAL, fetch=bool(data.get("fetch", False)))
+        try:
+            df, _ = get_data(symbol, INTERVAL, fetch=bool(data.get("fetch", False)))
+        except Exception as exc:
+            # No cached candles (fresh server) and no fetch: a clear answer, not a server error.
+            return jsonify({
+                "error": f"No price data for {symbol} yet. Run it with fetch enabled first. ({exc})",
+                "code": "no_data",
+            }), 422
         result = run_backtest(df, symbol, max_bars=int(data.get("max_bars", 800)))
         if not result.get("error"):
             _persist_backtest_result(symbol, result)

@@ -13,6 +13,7 @@ waitress==3.0.1
 python-dotenv==1.2.2
 SQLAlchemy==2.0.32
 pymysql==1.1.1
+certifi>=2024.2.2  # CA bundle for verified MySQL TLS (ssl-mode=VERIFY_IDENTITY)
 PyJWT==2.13.0
 Werkzeug==3.1.6
 gunicorn==23.0.0
