@@ -20,3 +20,5 @@ notebooks/
 test_smc.db
 *.db
 *.docx
+
+.env.*

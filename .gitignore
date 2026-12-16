@@ -52,3 +52,7 @@ data/spreads/
 # Runtime market data and snapshots: fetched/created at run time, never needed in git or the image
 data/*
 !data/.gitkeep
+
+# Local secret files (e.g. .env.render with the values to paste into Render)
+.env.*
+!.env.example
