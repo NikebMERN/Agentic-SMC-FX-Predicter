@@ -34,9 +34,10 @@ DEFAULT_FX_PAIRS: list[str] = [
     "CADSGD", "CADHKD",
     "CHFSGD", "CHFHKD",
     "SEKJPY", "NOKJPY", "MXNJPY",
+    "XAUUSD",
 ]
 
-_CATALOG_VERSION = "2026-04-100"
+_CATALOG_VERSION = "2026-12-xauusd"  # bump when DEFAULT_FX_PAIRS changes: startup merges new pairs in
 _CSV_PAIR_RE = re.compile(r"^([A-Z]{6})_\d+min\.csv$", re.I)
 
 

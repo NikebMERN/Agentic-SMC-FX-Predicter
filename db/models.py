@@ -65,7 +65,7 @@ class ThresholdOverride(Base):
 class Setting(Base):
     __tablename__ = 'settings'
     key = Column(String(64), primary_key=True)
-    value = Column(String(512), nullable=False)
+    value = Column(Text, nullable=False)  # pair lists exceed 512 chars
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 

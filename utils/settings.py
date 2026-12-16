@@ -102,7 +102,9 @@ def get_supported_pairs() -> list[str]:
     base = list(DEFAULT_FX_PAIRS)
     raw = get("supported_pairs")
     if raw:
-        extra = [p.strip().upper() for p in raw.split(",") if p.strip()]
+        # Skip anything that is not a 6-letter symbol (e.g. a list cut short by an old
+        # 512-character column left a fragment like "X").
+        extra = [p.strip().upper() for p in raw.split(",") if len(p.strip()) == 6 and p.strip().isalpha()]
         if extra:
             return merge_pairs(base, extra)
     return merge_pairs(base, config.SUPPORTED_PAIRS, pairs_from_data_dir(DATA_DIR, INTERVAL))

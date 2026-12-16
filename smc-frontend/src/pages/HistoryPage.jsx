@@ -224,6 +224,12 @@ export default function HistoryPage() {
                       <span>Target: {r.target_price?.toFixed?.(5) ?? "—"}</span>
                       <span>Market: {r.actual_direction ?? "—"} {r.market_outcome ? `(${r.market_outcome})` : ""}</span>
                     </div>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      How this is judged: stop hit first = wrong, target hit = right; otherwise the average price over the{" "}
+                      {r.horizon === "scalping" ? "1 hour" : r.horizon === "swing" ? "24 hours" : "2 hours"} after the
+                      signal must move in the trade's direction.
+                      {r.actual_price != null && ` Average price: ${Number(r.actual_price).toFixed(5)}.`}
+                    </p>
                     {chartLoading === r.id && <p className="py-4 text-sm text-slate-500">Loading chart…</p>}
                     {chart && <PredictionHistoryChart data={chart} />}
                     <TradeEntryFeedback

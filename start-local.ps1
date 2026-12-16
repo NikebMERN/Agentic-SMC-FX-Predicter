@@ -9,7 +9,8 @@
      process only: local database (MySQL from MYSQL_* in .env if it is running, else
      SQLite smc_local.db; a remote DATABASE_URL is never used), development mode, no Redis,
      no alert emails, Telegram bot off.
-     To run the bot locally, add LOCAL_TELEGRAM_BOT_TOKEN=<token of a separate test bot>
+     The Telegram bot runs too: with LOCAL_TELEGRAM_BOT_TOKEN (a test bot) if set, else with
+     TELEGRAM_BOT_TOKEN. LOCAL_TELEGRAM_BOT=off in .env starts the website without the bot.
      to .env; it is used instead of the production token.
   4. Runs `run.py <command>` with any extra arguments.
 
@@ -78,21 +79,24 @@ if ($Production) {
     $env:SMTP_HOST = ""          # no alert e-mails from a local machine
     $localBot = $env:LOCAL_TELEGRAM_BOT_TOKEN
     if (-not $localBot) { $localBot = Read-DotEnvValue "LOCAL_TELEGRAM_BOT_TOKEN" }
-    if (-not $localBot -and $Command -eq "bot") {
-        Write-Host "No LOCAL_TELEGRAM_BOT_TOKEN in .env (a separate test bot is safest)." -ForegroundColor Yellow
-        Write-Host "You can use the bot token from .env instead, with the LOCAL database." -ForegroundColor Yellow
-        Write-Host "Only do this if the deployed bot is stopped, or the two will fight over messages." -ForegroundColor Yellow
-        $answer = Read-Host "Use the .env bot token locally? (y/N)"
-        if ($answer -match '^(y|yes)$') { $localBot = Read-DotEnvValue "TELEGRAM_BOT_TOKEN" }
+    $botSource = "LOCAL_TELEGRAM_BOT_TOKEN (test bot)"
+    $localBotMode = (Read-DotEnvValue "LOCAL_TELEGRAM_BOT").ToLower()
+    if (-not $localBot -and $localBotMode -ne "off") {
+        # No separate test bot: run the main bot from .env together with the website.
+        $localBot = Read-DotEnvValue "TELEGRAM_BOT_TOKEN"
+        $botSource = "TELEGRAM_BOT_TOKEN from .env"
     }
     if ($localBot) {
         $env:TELEGRAM_BOT_TOKEN = $localBot
         $env:TELEGRAM_BOT_ENABLED = "true"
-        $botNote = "bot enabled with the local database"
+        $botNote = "ON ($botSource, local database)"
+        if ($botSource -like "TELEGRAM_BOT_TOKEN*") {
+            Write-Host "Telegram: using your main bot locally. If the deployed Telegram worker is running with the same token, only one of them receives messages: stop it, or put a test bot in LOCAL_TELEGRAM_BOT_TOKEN. Set LOCAL_TELEGRAM_BOT=off in .env to start without the bot." -ForegroundColor Yellow
+        }
     } else {
         $env:TELEGRAM_BOT_TOKEN = ""
         $env:TELEGRAM_BOT_ENABLED = "false"
-        $botNote = "off (set LOCAL_TELEGRAM_BOT_TOKEN in .env to run a test bot)"
+        $botNote = "off (no TELEGRAM_BOT_TOKEN in .env, or LOCAL_TELEGRAM_BOT=off)"
     }
     # Database: local MySQL from .env (MYSQL_*) when it is running, otherwise SQLite.
     $dbLabel = "SQLite (smc_local.db)"

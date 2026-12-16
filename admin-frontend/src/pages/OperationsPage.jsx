@@ -7,6 +7,11 @@ export default function OperationsPage() {
   const [service, setService] = useState("ai-worker");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [capability, setCapability] = useState(null);
+  const [restarting, setRestarting] = useState(false);
+  useEffect(() => {
+    api("/system/restart").then(setCapability).catch(() => setCapability(null));
+  }, []);
   const load = useCallback(() => api("/jobs").then(setJobs).catch((e) => setError(e.message)), []);
   useEffect(() => {
     load();
@@ -14,16 +19,38 @@ export default function OperationsPage() {
     return () => window.clearInterval(timer);
   }, [load]);
 
+  const local = capability?.mode === "local";
+  const target = local ? "all" : service;
+
   async function restart() {
-    if (!window.confirm(`Request production restart for ${service}?`)) return;
+    const what = local ? "the whole platform (API, Telegram bot, monitors)" : service;
+    if (!window.confirm(`Restart ${what}? Users may see errors for up to 30 seconds.`)) return;
+    setRestarting(true);
+    setError("");
     try {
-      await api("/system/restart", {
+      const res = await api("/system/restart", {
         method: "POST",
-        body: JSON.stringify({ service, confirmation: `RESTART ${service}` }),
+        body: JSON.stringify({ service: target, confirmation: `RESTART ${target}` }),
       });
-      setNotice(`Restart requested for ${service}`);
+      setNotice(res.message || `Restart requested for ${target}`);
+      if (res.mode === "local") {
+        // Wait for the server to go away and come back.
+        const started = Date.now();
+        await new Promise((r) => setTimeout(r, 4000));
+        while (Date.now() - started < 90000) {
+          try {
+            await api("/system/restart");
+            setNotice("Platform restarted and back online.");
+            break;
+          } catch {
+            await new Promise((r) => setTimeout(r, 2000));
+          }
+        }
+      }
     } catch (e) {
       setError(e.message);
+    } finally {
+      setRestarting(false);
     }
   }
 
@@ -36,13 +63,27 @@ export default function OperationsPage() {
       <PageAlerts error={error} notice={notice} onClearNotice={() => setNotice("")} />
       <section className="rounded-lg border border-[#30363d] bg-[#161b22] p-4">
         <h2 className="mb-2 font-medium">Service restart</h2>
-        <div className="flex gap-2">
-          <select value={service} onChange={(e) => setService(e.target.value)} className="rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-sm">
-            {["api", "ai-worker", "scheduler", "all"].map((item) => <option key={item}>{item}</option>)}
-          </select>
-          <button type="button" onClick={restart} className="rounded bg-[#da3633] px-3 py-2 text-sm text-white">Request restart</button>
+        <div className="flex flex-wrap items-center gap-2">
+          {!local && (
+            <select value={service} onChange={(e) => setService(e.target.value)} disabled={!capability?.available} className="rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-sm">
+              {["api", "ai-worker", "scheduler", "all"].map((item) => <option key={item}>{item}</option>)}
+            </select>
+          )}
+          <button
+            type="button"
+            onClick={restart}
+            disabled={!capability?.available || restarting}
+            className="rounded bg-[#da3633] px-3 py-2 text-sm text-white disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {restarting ? "Restarting…" : local ? "Restart platform" : "Request restart"}
+          </button>
+          {capability && (
+            <span className={`rounded px-2 py-0.5 text-xs ${capability.available ? "bg-[#238636]/20 text-[#3fb950]" : "bg-[#9e6a03]/20 text-[#d29922]"}`}>
+              {capability.available ? (local ? "Local runner" : "Webhook ready") : "Not set up"}
+            </span>
+          )}
         </div>
-        <p className="mt-2 text-xs text-[#8b949e]">Requires the deployment-controlled `SYSTEM_RESTART_WEBHOOK`; no shell commands are exposed.</p>
+        <p className="mt-2 text-xs text-[#8b949e]">{capability?.detail || "Checking restart support…"}</p>
       </section>
       {[
         ["Training jobs", jobs.training],

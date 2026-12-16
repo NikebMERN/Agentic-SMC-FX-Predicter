@@ -278,6 +278,28 @@ def _migrate_schema(engine):
                     "UPDATE model_versions SET status='champion' WHERE status='ACTIVE'"
                 ))
 
+        # settings.value was VARCHAR(512): the pair list is longer, so MySQL cut it
+        # (dropping XAUUSD and every pair after the cut). Widen it and repair the lists.
+        if "settings" in tables and engine.dialect.name in ("mysql", "mariadb", "postgresql"):
+            value_col = next((c for c in inspector.get_columns("settings") if c["name"] == "value"), None)
+            if value_col is not None and getattr(value_col["type"], "length", None):
+                if engine.dialect.name == "postgresql":
+                    conn.execute(text("ALTER TABLE settings ALTER COLUMN value TYPE TEXT"))
+                else:
+                    conn.execute(text("ALTER TABLE settings MODIFY value TEXT NOT NULL"))
+                log.info("Migrated settings: value is now TEXT")
+        if "settings" in tables:
+            import re as _re
+            key_col = "`key`" if engine.dialect.name in ("mysql", "mariadb") else '"key"'
+            for setting_key in ("supported_pairs", "disabled_pairs"):
+                raw = conn.execute(text(f"SELECT value FROM settings WHERE {key_col} = :k"), {"k": setting_key}).scalar()
+                if not raw:
+                    continue
+                cleaned = ",".join(p for p in (x.strip().upper() for x in raw.split(",")) if _re.fullmatch(r"[A-Z]{6}", p))
+                if cleaned != raw:
+                    conn.execute(text(f"UPDATE settings SET value = :v WHERE {key_col} = :k"), {"v": cleaned, "k": setting_key})
+                    log.info("Repaired settings.%s (removed invalid or cut-off entries)", setting_key)
+
         if "user_feedback" in tables:
             uf_cols = {c["name"] for c in inspector.get_columns("user_feedback")}
             if "trade_entry" in uf_cols:
@@ -302,7 +324,10 @@ def _run_alembic():
             command.upgrade(cfg, "head")
             log.info("Alembic migrations applied.")
     except Exception as exc:
-        log.warning("Alembic upgrade skipped or failed: %s", exc)
+        import re
+        # Never write database credentials to the log.
+        detail = re.sub(r"://([^:/@\s]+):[^@\s]+@", r"://\1:***@", str(exc))
+        log.warning("Alembic upgrade skipped or failed: %s", detail)
 
 
 def _stamp_alembic_head_if_unversioned(engine) -> None:
@@ -313,11 +338,16 @@ def _stamp_alembic_head_if_unversioned(engine) -> None:
         ini = os.path.join(os.path.dirname(__file__), "alembic.ini")
         if not os.path.exists(ini):
             return
+        from sqlalchemy import inspect as _inspect
+        if "alembic_version" in _inspect(engine).get_table_names():
+            return  # already versioned: _run_alembic applies the newer migrations
         cfg = Config(ini)
         command.stamp(cfg, "head")
         log.info("Verified compatibility schema stamped at Alembic head.")
     except Exception as exc:
-        log.warning("Alembic stamp skipped or failed: %s", exc)
+        import re
+        detail = re.sub(r"://([^:/@\s]+):[^@\s]+@", r"://\1:***@", str(exc))
+        log.warning("Alembic stamp skipped or failed: %s", detail)
 
 
 def _verify_schema(engine) -> None:
@@ -1042,6 +1072,46 @@ def cmd_telegram_worker() -> None:
     _bot_supervisor()
 
 
+def _register_local_restart() -> None:
+    """Under the supervisor (see _supervise), the admin "Restart" button exits this
+    process with RESTART_EXIT_CODE and the supervisor starts a fresh one."""
+    if os.getenv("SMARTFLOW_SUPERVISED") != "1":
+        return
+    from services.runtime_monitor import RESTART_EXIT_CODE, register_local_restart
+
+    def restart() -> None:
+        log.warning("Restart requested from the admin panel; restarting the platform.")
+        try:
+            _stop_child_processes()
+            _stop_monitors()
+        finally:
+            os._exit(RESTART_EXIT_CODE)
+
+    register_local_restart(restart)
+
+
+def _supervise() -> int:
+    """Run the platform as a child process and start it again when it asks to restart.
+    Logs keep going to the same terminal; Ctrl+C stops everything."""
+    from services.runtime_monitor import RESTART_EXIT_CODE
+
+    env = {**os.environ, "SMARTFLOW_SUPERVISED": "1"}
+    while True:
+        child = subprocess.Popen([sys.executable, *sys.argv], env=env)
+        try:
+            code = child.wait()
+        except KeyboardInterrupt:
+            try:
+                child.wait(timeout=20)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                child.kill()
+            return 0
+        if code != RESTART_EXIT_CODE:
+            return code
+        log.info("Starting the platform again...")
+        time.sleep(1)
+
+
 def cmd_all(build_frontend: bool = True, dev_frontend: bool = False):
     from utils.config import IS_DEVELOPMENT, TELEGRAM_BOT_TOKEN
 
@@ -1061,6 +1131,7 @@ def cmd_all(build_frontend: bool = True, dev_frontend: bool = False):
     init_database()
     _prepare_platform_ports(dev_mode)
     start_background_services()
+    _register_local_restart()
 
     api_thread = _start_api_thread()
     _start_frontend_processes(dev_mode)
@@ -1368,6 +1439,9 @@ def main():
         from scripts.frontend import build_admin_frontend
         ok = build_admin_frontend(force=True)
         sys.exit(0 if ok else 1)
+    elif args.command in (None, "dev", "start") and os.getenv("SMARTFLOW_SUPERVISED") != "1" \
+            and os.getenv("SMARTFLOW_NO_SUPERVISOR") != "1":
+        sys.exit(_supervise())
     elif args.command == "dev":
         cmd_all(build_frontend=not args.no_build, dev_frontend=True)
     elif args.command == "start":

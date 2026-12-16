@@ -72,6 +72,7 @@ export function groupPairs(pairs, sort, detailBySymbol) {
         if (d.atr_pct == null) return "na";
         return d.atr_pct >= t2 ? "high" : d.atr_pct >= t1 ? "medium" : "low";
       case "majors":
+        if (/^X(AU|AG|PT|PD)/.test(d.symbol || "")) return "exotic";
         return d.tier >= 1 ? "major" : d.tier >= 0.8 ? "cross" : "exotic";
       case "popular":
         return (d.analyses_7d || 0) >= 10 ? "hot" : (d.analyses_7d || 0) >= 1 ? "some" : "none";

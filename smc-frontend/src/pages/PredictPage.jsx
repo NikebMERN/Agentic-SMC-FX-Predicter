@@ -363,6 +363,19 @@ export default function PredictPage() {
             Reading {symbol} across timeframes, checking spread, news and risk…
           </div>
         )}
+        {!result && (
+          <div className="mb-4">
+            <AnalysisChart
+              key={symbol}
+              chart={{ symbol, interval: "15min", candles: [], levels: [], zones: [], markers: [] }}
+              height={420}
+              title={`${symbol} · live market`}
+            />
+            <p className="mt-1 text-[11px] text-slate-500">
+              Live price chart. Press Analyze to draw the order blocks, FVGs, liquidity, entry, stop and target on it.
+            </p>
+          </div>
+        )}
         {d && (
           <div className={`mb-4 rounded-xl border p-4 ${ACTION_BG[d.action] || "border-slate-700 bg-slate-900"}`}>
             <div className="flex flex-wrap items-baseline justify-between gap-2">

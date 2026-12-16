@@ -783,6 +783,9 @@ async def _clear_webhook_for_polling(bot: Bot) -> bool:
         return False
 
 
+_conflict_count = 0
+
+
 async def _post_init(application):
     await _clear_webhook_for_polling(application.bot)
 
@@ -790,8 +793,17 @@ async def _post_init(application):
 async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     err = context.error
     if isinstance(err, Conflict):
-        log.warning("Telegram polling conflict (%s) — clearing webhook again.", err)
-        await _clear_webhook_for_polling(context.application.bot)
+        global _conflict_count
+        _conflict_count += 1
+        if _conflict_count == 3:
+            log.error(
+                "Another copy of this Telegram bot is running with the same token (usually the "
+                "deployed Telegram worker), so only one of them gets messages. Stop the other "
+                "copy, or use a separate test bot via LOCAL_TELEGRAM_BOT_TOKEN in .env."
+            )
+        elif _conflict_count < 3:
+            log.warning("Telegram polling conflict (%s) — clearing webhook again.", err)
+            await _clear_webhook_for_polling(context.application.bot)
         return
     if isinstance(err, (TimedOut, NetworkError)):
         log.warning("Telegram network error (transient): %s", err)

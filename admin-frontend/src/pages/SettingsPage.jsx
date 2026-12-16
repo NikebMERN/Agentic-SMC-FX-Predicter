@@ -196,7 +196,7 @@ export default function SettingsPage() {
         <div className="mb-3 flex flex-wrap gap-4">
           <div>
             <label className="mb-1 block text-xs text-[#8b949e]">Max stop-loss distance (% of price)</label>
-            <input value={slMaxPct} onChange={(e) => setSlMaxPct(e.target.value)} type="number" step="0.05" min="0.05" max="2" className="w-32 rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-sm" />
+            <input value={slMaxPct} onChange={(e) => setSlMaxPct(e.target.value)} type="number" step="0.05" min="0.05" max="3" className="w-32 rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-sm" />
             <p className="mt-1 text-[11px] text-[#8b949e]">0.40% ≈ 40 pips on EURUSD</p>
           </div>
           <div>

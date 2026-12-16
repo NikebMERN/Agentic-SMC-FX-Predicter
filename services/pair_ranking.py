@@ -49,6 +49,7 @@ CURRENCY_SESSION = {
     "KWD": "london", "BHD": "london", "OMR": "london", "EGP": "london", "NGN": "london",
     "KES": "london", "ETB": "london",
     "USD": "new_york", "CAD": "new_york", "MXN": "new_york", "BRL": "new_york",
+    "XAU": "london",  # gold: London fix and the London/New York overlap carry the volume
 }
 G8 = {"USD", "EUR", "JPY", "GBP", "CHF", "CAD", "AUD", "NZD"}
 MAJORS = {"EURUSD", "GBPUSD", "USDJPY", "USDCHF", "USDCAD", "AUDUSD", "NZDUSD"}
@@ -92,6 +93,8 @@ def in_kill_zone(now: datetime) -> str | None:
 def liquidity_tier(symbol: str) -> float:
     if symbol in MAJORS:
         return 1.0
+    if symbol == "XAUUSD":
+        return 0.9  # deep market, but wider spread than the majors
     base, quote = symbol[:3], symbol[3:6]
     if base in G8 and quote in G8:
         return 0.8

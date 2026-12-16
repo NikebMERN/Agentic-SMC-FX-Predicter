@@ -34,10 +34,10 @@ CONTROLS: list[dict] = [
      "min": 2, "max": 30, "step": 0.5, "default": 5.0},
     {"key": "sl_max_pct", "group": "Stops & targets", "label": "Maximum stop distance",
      "help": "Setups whose protective structure is further away are rejected.", "unit": "% of price",
-     "min": 0.1, "max": 3.0, "step": 0.05, "default": 0.5},
+     "min": 0.05, "max": 3.0, "step": 0.05, "default": 0.4},
     {"key": "tp_max_pct", "group": "Stops & targets", "label": "Maximum target distance",
      "help": "Caps unrealistic targets.", "unit": "% of price",
-     "min": 0.1, "max": 5.0, "step": 0.05, "default": 1.0},
+     "min": 0.1, "max": 6.0, "step": 0.05, "default": 0.8},
 ]
 _BY_KEY = {c["key"]: c for c in CONTROLS}
 

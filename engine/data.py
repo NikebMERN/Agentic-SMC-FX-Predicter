@@ -221,6 +221,15 @@ def normalize_symbol(symbol: str) -> str:
     return symbol
 
 
+def utc_to_data_clock(dt) -> pd.Timestamp:
+    """A UTC datetime (naive = UTC, as stored in the database) on the candle clock:
+    naive DATA_TZ, the convention every candle frame and CSV cache uses."""
+    t = pd.Timestamp(dt)
+    if t.tzinfo is None:
+        t = t.tz_localize("UTC")
+    return t.tz_convert(DATA_TZ).tz_localize(None)
+
+
 def to_oanda_instrument(symbol: str) -> str:
     """EURUSD -> EUR_USD for OANDA API."""
     s = normalize_symbol(symbol)

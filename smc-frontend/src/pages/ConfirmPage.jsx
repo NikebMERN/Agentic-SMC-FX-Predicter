@@ -3,7 +3,6 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "../api/client.js";
 import { useAuth } from "../context/auth.js";
 import ApprovedRoute from "../components/ApprovedRoute.jsx";
-import MarketChart from "../components/MarketChart.jsx";
 import AnalysisChart from "../components/AnalysisChart.jsx";
 import TradeEntryFeedback from "../components/TradeEntryFeedback.jsx";
 import { isTradeAction } from "../utils/tradeActions.js";
@@ -69,25 +68,25 @@ function DecisionSummary({ result, waitReason, confirmationReason }) {
         <div className="mt-3">
           <AnalysisChart chart={result.chart} height={380} />
         </div>
-      ) : result?.candle_snapshot?.length > 0 && (
-        <div className="mt-3 rounded border border-slate-700 bg-slate-950/60 p-3">
-          <MarketChart
-            pair={result.symbol}
-            candles={result.candle_snapshot}
-            height={280}
-            lines={[
-              d.entry > 0 && { price: d.entry, color: "#38bdf8", title: "Entry" },
-              (d.invalidation_price ?? d.stop_loss) > 0 && {
-                price: d.invalidation_price ?? d.stop_loss,
-                color: "#ef4444",
-                title: "Stop",
-              },
-              (d.target_liquidity ?? d.take_profit) > 0 && {
-                price: d.target_liquidity ?? d.take_profit,
-                color: "#22c55e",
-                title: "Target",
-              },
-            ].filter(Boolean)}
+      ) : result?.symbol && (
+        <div className="mt-3">
+          {/* No saved analysis chart: live candles on the same chart, with the trade levels. */}
+          <AnalysisChart
+            height={340}
+            title={`${result.symbol} · live market`}
+            chart={{
+              symbol: result.symbol,
+              interval: result.interval || "15min",
+              action: d?.action,
+              candles: [],
+              zones: [],
+              markers: [],
+              levels: [
+                d?.entry > 0 && { kind: "entry", price: d.entry, label: "Entry" },
+                (d?.invalidation_price ?? d?.stop_loss) > 0 && { kind: "sl", price: d.invalidation_price ?? d.stop_loss, label: "SL" },
+                (d?.target_liquidity ?? d?.take_profit) > 0 && { kind: "tp", price: d.target_liquidity ?? d.take_profit, label: "TP" },
+              ].filter(Boolean),
+            }}
           />
         </div>
       )}

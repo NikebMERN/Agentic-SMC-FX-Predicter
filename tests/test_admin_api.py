@@ -197,3 +197,23 @@ def test_refresh_status(client, admin_token):
     res = client.get("/admin/api/data/refresh/status", headers=auth(admin_token))
     assert res.status_code == 200
     assert "running" in res.get_json()
+
+
+def test_settings_stop_limits_match_risk_controls(client, admin_token):
+    h = auth(admin_token)
+    # A wide stop saved on the Risk controls page (e.g. for gold) ...
+    assert client.put("/admin/api/risk-controls", headers=h, json={"sl_max_pct": 2.5}).status_code == 200
+    # ... must not block saving the Settings page, which sends the field back unchanged.
+    res = client.post("/admin/api/settings", headers=h, json={
+        "sl_max_pct": "2.5", "tp_max_pct": "", "min_final_confidence": "0.6"})
+    assert res.status_code == 200, res.get_json()
+    # Settings accepts the same range as Risk controls, and refuses values outside it.
+    assert client.post("/admin/api/settings", headers=h, json={"sl_max_pct": "3"}).status_code == 200
+    bad = client.post("/admin/api/settings", headers=h, json={"sl_max_pct": "4"})
+    assert bad.status_code == 400 and "between 0.05% and 3%" in bad.get_json()["error"]
+    assert client.post("/admin/api/settings", headers=h, json={"sl_max_pct": "abc"}).status_code == 400
+    client.post("/admin/api/settings", headers=h, json={"sl_max_pct": "0.4"})
+
+
+def test_gold_is_a_default_instrument(client):
+    assert "XAUUSD" in client.get("/pairs").get_json()["pairs"]

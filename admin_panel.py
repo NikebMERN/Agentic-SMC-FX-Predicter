@@ -1066,17 +1066,24 @@ def update_settings(admin_id):
         settings.set("disabled_pairs", ",".join(pairs))
         applied["disabled_pairs"] = pairs
 
-    # Max SL/TP distance as a percent of price — keeps levels realistic.
-    for key, low, high in (("sl_max_pct", 0.05, 2.0), ("tp_max_pct", 0.10, 5.0)):
-        if key in data:
-            try:
-                value = float(data[key])
-            except (TypeError, ValueError):
-                return jsonify({"error": f"{key} must be a number"}), 400
-            if not low <= value <= high:
-                return jsonify({"error": f"{key} must be between {low} and {high} (percent)"}), 400
-            settings.set(key, str(value))
-            applied[key] = value
+    # Max SL/TP distance as a percent of price. Same limits as the Risk controls page.
+    from services.risk_controls import CONTROLS as _RISK_CONTROLS
+    bounds = {c["key"]: c for c in _RISK_CONTROLS}
+    for key, name in (("sl_max_pct", "Max stop-loss distance"), ("tp_max_pct", "Max take-profit distance")):
+        raw = data.get(key)
+        if raw is None or str(raw).strip() == "":
+            continue  # field left empty: keep the current value
+        try:
+            value = round(float(raw), 4)
+        except (TypeError, ValueError):
+            return jsonify({"error": f"{name} must be a number (percent of price)"}), 400
+        if str(value) == str(settings.get(key, "") or ""):
+            continue  # unchanged: never block saving other settings
+        low, high = bounds[key]["min"], bounds[key]["max"]
+        if not low <= value <= high:
+            return jsonify({"error": f"{name} must be between {low:g}% and {high:g}% of price"}), 400
+        settings.set(key, str(value))
+        applied[key] = value
 
     if "ml_mode" in data:
         value = str(data["ml_mode"]).strip().lower()
@@ -2031,6 +2038,13 @@ def system_health(admin_id):
         "jobs": jobs,
         "checked_at": datetime.now(timezone.utc).isoformat(),
     })
+
+
+@admin_bp.route("/admin/api/system/restart", methods=["GET"])
+@admin_required
+def system_restart_capability(admin_id):
+    from services.runtime_monitor import restart_capability
+    return jsonify(restart_capability())
 
 
 @admin_bp.route("/admin/api/system/restart", methods=["POST"])

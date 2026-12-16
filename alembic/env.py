@@ -7,7 +7,8 @@ from db.session import Base, DATABASE_URL
 import db.models  # noqa: F401
 
 config = context.config
-config.set_main_option("sqlalchemy.url", DATABASE_URL)
+# ConfigParser treats "%" as interpolation; URL-encoded passwords contain "%40" etc.
+config.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

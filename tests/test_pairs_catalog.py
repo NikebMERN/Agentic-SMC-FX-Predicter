@@ -3,7 +3,8 @@ from utils.pairs import DEFAULT_FX_PAIRS, merge_pairs
 
 
 def test_default_catalog_has_many_pairs():
-    assert len(DEFAULT_FX_PAIRS) == 96
+    assert len(DEFAULT_FX_PAIRS) == 97
+    assert "XAUUSD" in DEFAULT_FX_PAIRS
     assert "EURUSD" in DEFAULT_FX_PAIRS
     assert "GBPJPY" in DEFAULT_FX_PAIRS
     assert "USDSGD" in DEFAULT_FX_PAIRS
@@ -23,7 +24,7 @@ def test_config_uses_full_catalog_when_env_unset(monkeypatch):
     import utils.config as cfg
 
     importlib.reload(cfg)
-    assert len(cfg.SUPPORTED_PAIRS) == 96
+    assert len(cfg.SUPPORTED_PAIRS) == 97
 
 
 def test_merge_pairs_deduplicates():

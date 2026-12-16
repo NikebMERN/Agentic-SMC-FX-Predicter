@@ -145,9 +145,8 @@ def get_review_candles(user_id: int, review_id: int, bars: int = 48) -> dict | N
                 source = "cache"
 
             if review.predicted_at and not df.empty:
-                pred_ts = pd.Timestamp(review.predicted_at)
-                if pred_ts.tzinfo is None:
-                    pred_ts = pred_ts.tz_localize(None)
+                from engine.data import utc_to_data_clock
+                pred_ts = utc_to_data_clock(review.predicted_at)
                 idx = df.index
                 if hasattr(idx, "tz") and idx.tz is not None and pred_ts.tzinfo is None:
                     pred_ts = pred_ts.tz_localize(idx.tz)

@@ -49,6 +49,7 @@ export default defineConfig(({ mode }) => ({
         "/notifications",
         "/telegram",
         "/healthz",
+        "/api",
       ]),
       // SSE trade stream only — not a React page route
       "^/predict/\\d+": { target: API, changeOrigin: true },

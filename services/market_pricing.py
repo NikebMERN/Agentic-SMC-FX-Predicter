@@ -75,21 +75,53 @@ def _tradeable_instruments(account: str) -> set[str]:
     return names
 
 
+_candles_ok: dict[str, tuple[float, bool]] = {}
+CANDLES_TTL_SECONDS = 24 * 3600
+
+
+def _candles_available(symbol: str) -> bool:
+    """True when OANDA serves price candles for the symbol (one tiny request, cached a
+    day). Only a definite "invalid instrument" answer counts as unavailable."""
+    now = time.time()
+    hit = _candles_ok.get(symbol)
+    if hit and now - hit[0] < CANDLES_TTL_SECONDS:
+        return hit[1]
+    token, host = _config()
+    try:
+        r = _session.get(
+            f"{host}/v3/instruments/{_instrument(symbol)}/candles",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"granularity": "H1", "count": 1, "price": "M"},
+            timeout=10,
+        )
+    except Exception:
+        return True  # network trouble is not proof the pair is unsupported
+    ok = not (r.status_code in (400, 404) and "instrument" in r.text.lower())
+    _candles_ok[symbol] = (now, ok)
+    return ok
+
+
 def offered_symbols(symbols: list[str]) -> set[str] | None:
-    """The subset of symbols the OANDA account offers, or None when that is unknown
-    (OANDA not configured or unreachable) so callers do not drop pairs blindly."""
+    """The subset of symbols OANDA can supply price data for, or None when that is
+    unknown (OANDA not configured or unreachable) so callers do not drop pairs blindly.
+
+    Pairs the account trades are accepted from the instrument list; anything else
+    (e.g. XAUUSD on accounts that cannot trade metals, which still have candles) is
+    checked with one cached candle request."""
     token, _ = _config()
     if not token:
         return None
     try:
         account = _account()
-        if not account:
-            return None
-        offered = _tradeable_instruments(account)
+        offered = _tradeable_instruments(account) if account else set()
     except Exception as exc:
         log.warning("OANDA instrument list unavailable: %s", exc)
         return None
-    return {s.upper() for s in symbols if _instrument(s) in offered}
+    out = set()
+    for s in symbols:
+        if _instrument(s) in offered or _candles_available(s.upper()):
+            out.add(s.upper())
+    return out
 
 
 def _instrument(symbol: str) -> str:

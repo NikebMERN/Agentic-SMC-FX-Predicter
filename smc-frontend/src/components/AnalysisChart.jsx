@@ -7,11 +7,20 @@ import {
   createChart,
   createSeriesMarkers,
 } from "lightweight-charts";
+import { api } from "../api/client.js";
+import { INTERVAL_SECONDS, TIMEFRAMES, decimalsFor, fmtClock, snapToBar, tfLabel } from "../utils/chartTime.js";
+import { LineGuide, Legend, LiveBadge, WaitingPanel } from "./ChartPanels.jsx";
 
 /*
- * Candlestick chart with the SMC/ICT analysis drawn on it.
- * chart = { candles, zones, levels, markers, waiting_for, after } — all times are UTC epoch seconds.
+ * Live candlestick chart with the SMC/ICT analysis drawn on it (TradingView-style):
+ * timeframe switcher, live forming candle, candle-close countdown on the price axis,
+ * go-to-latest / fit / snapshot / full screen, and a line guide.
+ * chart = { symbol, interval, candles, zones, levels, markers, waiting_for, after, action }
+ * All times are UTC epoch seconds. With no candles the chart loads live bars itself.
  */
+
+const POLL_MS = 3000;
+const HISTORY_BARS = 300;
 
 const ZONE_COLORS = {
   ob: { bull: "rgba(34,197,94,0.16)", bear: "rgba(239,68,68,0.16)", border: { bull: "#22c55e", bear: "#ef4444" } },
@@ -99,19 +108,32 @@ class ZonesPrimitive {
   }
 }
 
-function decimalsFor(symbol) {
-  const s = (symbol || "").toUpperCase();
-  if (s.startsWith("XAU")) return 2;
-  return s.endsWith("JPY") ? 3 : 5;
-}
+const btn = "rounded border px-2 py-0.5 text-[11px] transition-colors";
 
-export default function AnalysisChart({ chart, height = 420, showAfter = true, title }) {
+export default function AnalysisChart({ chart, height = 420, showAfter = true, title, live = true }) {
+  const wrapRef = useRef(null);
   const boxRef = useRef(null);
+  const apiRef = useRef(null);
+  const seriesRef = useRef(null);
+  const timerLineRef = useRef(null);
+  const lastBarRef = useRef(null);
+  const feedRef = useRef(null);
+  const liveRef = useRef(new Map());
+  const rangeRef = useRef(null);
+  const symbol = chart?.symbol;
+  const analysisTf = chart?.interval || "15min";
+  const [tf, setTf] = useState(analysisTf);
   const [layers, setLayers] = useState(() => Object.fromEntries(LAYERS.map(([k]) => [k, true])));
   const [hover, setHover] = useState(null);
+  const [feed, setFeed] = useState(null);
+  const [remote, setRemote] = useState({ key: "", candles: [], error: "" });
+  const [full, setFull] = useState(false);
   const wait = chart?.waiting_for;
+  const dec = decimalsFor(symbol);
 
-  const data = useMemo(() => {
+  useEffect(() => setTf(chart?.interval || "15min"), [chart?.interval, symbol]);
+
+  const analysisData = useMemo(() => {
     if (!chart?.candles?.length) return [];
     const seen = new Set();
     const all = [...chart.candles, ...((showAfter && chart.after) || [])];
@@ -119,34 +141,96 @@ export default function AnalysisChart({ chart, height = 420, showAfter = true, t
       .filter((c) => c.time && !seen.has(c.time) && seen.add(c.time))
       .sort((a, b) => a.time - b.time);
   }, [chart, showAfter]);
+  const firstAnalysis = analysisData.length ? analysisData[0].time : 0;
+  const lastAnalysis = analysisData.length ? analysisData[analysisData.length - 1].time : 0;
+  const recent = !lastAnalysis || Date.now() / 1000 - lastAnalysis < 3 * 86400;
+  const useAnalysis = tf === analysisTf && analysisData.length > 0;
+  const remoteKey = `${symbol}|${tf}`;
+
+  // Other timeframes (or no analysis candles): load bars from the live feed.
+  useEffect(() => {
+    if (useAnalysis || !symbol) return undefined;
+    let cancelled = false;
+    const q = recent ? `count=${HISTORY_BARS}` : `since=${firstAnalysis}`;
+    api(`/api/market/candles/${symbol}?interval=${tf}&${q}`)
+      .then((res) => {
+        if (cancelled) return;
+        const candles = (res.candles || []).map((c) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close }));
+        setRemote({ key: remoteKey, candles, error: "" });
+      })
+      .catch((err) => !cancelled && setRemote({ key: remoteKey, candles: [], error: err.message }));
+    return () => {
+      cancelled = true;
+    };
+  }, [symbol, tf, useAnalysis, recent, firstAnalysis, remoteKey]);
+
+  const data = useMemo(
+    () => (useAnalysis ? analysisData : remote.key === remoteKey ? remote.candles : []),
+    [useAnalysis, analysisData, remote, remoteKey],
+  );
+  const dataLast = data.length ? data[data.length - 1].time : 0;
+  const step = INTERVAL_SECONDS[tf] || 0;
+  const liveOn = live && step > 0 && dataLast > 0 && Date.now() / 1000 - dataLast < Math.max(step * 480, 4 * 86400);
+
+  useEffect(() => {
+    liveRef.current = new Map();
+    feedRef.current = null;
+    setFeed(null);
+  }, [symbol, tf, dataLast]);
+
+  useEffect(() => {
+    const onFs = () => setFull(document.fullscreenElement === wrapRef.current);
+    document.addEventListener("fullscreenchange", onFs);
+    return () => document.removeEventListener("fullscreenchange", onFs);
+  }, []);
+
+  const chartHeight = full ? Math.max(300, window.innerHeight - 110) : height;
 
   useEffect(() => {
     const el = boxRef.current;
     if (!el || !data.length) return undefined;
-    const dec = decimalsFor(chart.symbol);
-    const api = createChart(el, {
-      height,
+    const times = data.map((c) => c.time);
+    const snap = (t) => snapToBar(times, t);
+    const api_ = createChart(el, {
+      height: chartHeight,
       layout: { background: { type: ColorType.Solid, color: "#0b1220" }, textColor: "#94a3b8", fontSize: 11 },
       grid: { vertLines: { color: "#111c2e" }, horzLines: { color: "#111c2e" } },
       crosshair: { mode: CrosshairMode.Normal },
       rightPriceScale: { borderColor: "#1e293b", scaleMargins: { top: 0.08, bottom: 0.08 } },
-      timeScale: { borderColor: "#1e293b", timeVisible: true, secondsVisible: false, rightOffset: 6 },
+      timeScale: { borderColor: "#1e293b", timeVisible: tf !== "daily", secondsVisible: false, rightOffset: 8 },
       localization: { priceFormatter: (p) => p.toFixed(dec) },
     });
-    const series = api.addSeries(CandlestickSeries, {
+    const series = api_.addSeries(CandlestickSeries, {
       upColor: "#22c55e", downColor: "#ef4444", borderVisible: false,
       wickUpColor: "#22c55e", wickDownColor: "#ef4444",
+      priceLineVisible: false, lastValueVisible: false,
       priceFormat: { type: "price", precision: dec, minMove: 1 / 10 ** dec },
     });
     series.setData(data);
+    apiRef.current = api_;
+    seriesRef.current = series;
+    let lastBar = data[data.length - 1];
+    for (const c of [...liveRef.current.values()].sort((a, b) => a.time - b.time)) {
+      if (c.time >= lastBar.time) {
+        series.update(c);
+        lastBar = c;
+      }
+    }
+    lastBarRef.current = lastBar;
+    // Live price line; its title is the candle-close countdown (like TradingView).
+    timerLineRef.current = series.createPriceLine({
+      price: lastBar.close, color: lastBar.close >= lastBar.open ? "#22c55e" : "#ef4444",
+      lineStyle: LineStyle.Dotted, lineWidth: 1, axisLabelVisible: true, title: "",
+    });
 
     const zones = [];
-    if (layers.zones) zones.push(...(chart.zones || []));
+    const fromOf = (t) => (t != null ? snap(t) ?? times[0] : times[0]);
+    if (layers.zones) zones.push(...(chart?.zones || []).map((z) => ({ ...z, from: fromOf(z.from) })));
     if (layers.wait && wait) {
       for (const c of wait.conditions || []) {
         if (c.type === "zone") {
           zones.push({ kind: "wait", bull: wait.direction === "BUY", low: c.low, high: c.high,
-            from: c.time || data[0].time, label: "WAIT: refine zone" });
+            from: fromOf(c.time), label: "WAIT: refine zone" });
         }
       }
     }
@@ -154,10 +238,10 @@ export default function AnalysisChart({ chart, height = 420, showAfter = true, t
 
     const specs = [];
     const line = (price, kind, label, priority) => specs.push({ price: Number(price), kind, label, priority });
-    const tradeable = !chart.action || /^(BUY|SELL)/.test(chart.action);
-    for (const lv of chart.levels || []) {
+    const tradeable = !chart?.action || /^(BUY|SELL)/.test(chart.action);
+    for (const lv of chart?.levels || []) {
       const isPlan = ["entry", "sl", "tp"].includes(lv.kind);
-      if (isPlan && !tradeable) continue; // older saved charts: WAIT has no tradeable entry
+      if (isPlan && !tradeable) continue;
       if ((isPlan && layers.plan) || (!isPlan && layers.liquidity)) line(lv.price, lv.kind, lv.label, isPlan ? 3 : 1);
     }
     if (layers.wait && wait) {
@@ -171,8 +255,6 @@ export default function AnalysisChart({ chart, height = 420, showAfter = true, t
         line(lp.take_profit, "tp", "Limit TP", 4);
       }
     }
-    // Labels closer than ~2.2% of the visible range overlap: keep the higher-priority one,
-    // still draw the other line (without its label) so nothing is lost.
     const hi = Math.max(...data.map((c) => c.high));
     const lo = Math.min(...data.map((c) => c.low));
     const gap = (hi - lo) * 0.022;
@@ -190,9 +272,11 @@ export default function AnalysisChart({ chart, height = 420, showAfter = true, t
 
     const markers = [];
     if (layers.structure) {
-      for (const m of chart.markers || []) {
+      for (const m of chart?.markers || []) {
+        const t = snap(m.time);
+        if (t == null) continue;
         markers.push({
-          time: m.time,
+          time: t,
           position: m.kind === "sweep" ? (m.bull ? "belowBar" : "aboveBar") : (m.bull ? "aboveBar" : "belowBar"),
           shape: m.kind === "sweep" ? "circle" : m.bull ? "arrowUp" : "arrowDown",
           color: m.kind === "sweep" ? "#facc15" : m.bull ? "#22c55e" : "#ef4444",
@@ -200,46 +284,159 @@ export default function AnalysisChart({ chart, height = 420, showAfter = true, t
         });
       }
     }
-    if (showAfter && chart.after?.length) {
-      markers.push({ time: chart.candles[chart.candles.length - 1].time, position: "aboveBar",
-        shape: "square", color: "#38bdf8", text: "Signal" });
+    if (showAfter && chart?.after?.length && chart.candles?.length) {
+      const t = snap(chart.candles[chart.candles.length - 1].time);
+      if (t != null) markers.push({ time: t, position: "aboveBar", shape: "square", color: "#38bdf8", text: "Signal" });
     }
-    if (markers.length) {
-      createSeriesMarkers(series, markers.filter((m) => data.some((c) => c.time === m.time)).sort((a, b) => a.time - b.time));
-    }
+    if (markers.length) createSeriesMarkers(series, markers.sort((a, b) => a.time - b.time));
 
-    api.subscribeCrosshairMove((p) => {
+    api_.subscribeCrosshairMove((p) => {
       const bar = p?.seriesData?.get(series);
       setHover(bar ? { ...bar, t: p.time } : null);
     });
-    api.timeScale().fitContent();
-    const ro = new ResizeObserver(() => api.applyOptions({ width: el.clientWidth }));
+    const ts = api_.timeScale();
+    const saved = rangeRef.current;
+    if (saved && saved.tf === tf && saved.symbol === symbol) ts.setVisibleLogicalRange(saved.range);
+    else if (data.length > 160) ts.setVisibleLogicalRange({ from: data.length - 150, to: data.length + 8 });
+    else ts.fitContent();
+    const ro = new ResizeObserver(() => api_.applyOptions({ width: el.clientWidth }));
     ro.observe(el);
     return () => {
+      const range = ts.getVisibleLogicalRange();
+      if (range) rangeRef.current = { tf, symbol, range };
       ro.disconnect();
-      api.remove();
+      seriesRef.current = null;
+      timerLineRef.current = null;
+      apiRef.current = null;
+      api_.remove();
     };
-  }, [chart, data, height, layers, wait, showAfter]);
+  }, [chart, data, chartHeight, layers, wait, showAfter, tf, symbol, dec]);
 
-  if (!chart?.candles?.length) {
-    return <p className="py-6 text-center text-sm text-slate-500">No chart data for this signal.</p>;
+  // Countdown + live price on the axis, every second.
+  useEffect(() => {
+    const id = setInterval(() => {
+      const ln = timerLineRef.current;
+      const bar = lastBarRef.current;
+      if (!ln || !bar) return;
+      const f = feedRef.current;
+      const left = f?.closesAt ? f.closesAt - (Date.now() / 1000 + (f.offset || 0)) : null;
+      ln.applyOptions({
+        price: bar.close,
+        color: bar.close >= bar.open ? "#22c55e" : "#ef4444",
+        title: left != null && left > -3 ? fmtClock(left) : "",
+      });
+    }, 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  // Live feed: keep the forming candle moving and add new candles as they open.
+  useEffect(() => {
+    if (!liveOn) return undefined;
+    let stopped = false;
+    let timer = null;
+    async function poll() {
+      if (stopped) return;
+      if (document.hidden) {
+        timer = setTimeout(poll, POLL_MS);
+        return;
+      }
+      const since = Math.max(dataLast, ...liveRef.current.keys());
+      try {
+        const res = await api(`/api/market/candles/${symbol}?interval=${tf}&since=${since}`);
+        if (stopped) return;
+        const fresh = (res.candles || []).filter((c) => c.time >= dataLast).sort((a, b) => a.time - b.time);
+        for (const c of fresh) {
+          const bar = { time: c.time, open: c.open, high: c.high, low: c.low, close: c.close };
+          liveRef.current.set(c.time, { ...bar, complete: c.complete });
+          try {
+            seriesRef.current?.update(bar);
+            if (!lastBarRef.current || bar.time >= lastBarRef.current.time) lastBarRef.current = bar;
+          } catch {
+            /* chart is being rebuilt; the candle is replayed from liveRef */
+          }
+        }
+        const all = [...liveRef.current.values()].sort((a, b) => a.time - b.time);
+        const last = all[all.length - 1];
+        const lastDone = [...all].reverse().find((c) => c.complete);
+        const next = {
+          price: last?.close ?? null,
+          lastClose: lastDone?.close ?? null,
+          closesAt: res.closes_at,
+          offset: (res.server_time || Date.now() / 1000) - Date.now() / 1000,
+          error: "",
+        };
+        feedRef.current = next;
+        setFeed(next);
+        timer = setTimeout(poll, POLL_MS);
+      } catch (err) {
+        if (stopped) return;
+        setFeed((f) => ({ ...(f || {}), error: err.message }));
+        timer = setTimeout(poll, POLL_MS * 5);
+      }
+    }
+    poll();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [liveOn, symbol, tf, dataLast]);
+
+  function snapshot() {
+    const canvas = apiRef.current?.takeScreenshot();
+    if (!canvas) return;
+    const a = document.createElement("a");
+    a.href = canvas.toDataURL("image/png");
+    a.download = `${symbol}_${tfLabel(tf)}_${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.png`;
+    a.click();
   }
-  const dec = decimalsFor(chart.symbol);
+
+  function toggleFull() {
+    if (document.fullscreenElement) document.exitFullscreen?.();
+    else wrapRef.current?.requestFullscreen?.();
+  }
+
+  const bar = hover || (data.length ? lastBarRef.current || data[data.length - 1] : null);
+  const chg = bar && bar.open ? ((bar.close - bar.open) / bar.open) * 100 : null;
+  const hasAnalysis = analysisData.length > 0;
 
   return (
-    <div className="rounded-xl border border-slate-800 bg-[#0b1220]">
+    <div ref={wrapRef} className={`rounded-xl border border-slate-800 bg-[#0b1220] ${full ? "overflow-auto" : ""}`}>
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3 py-2">
-        <div className="text-xs text-slate-400">
-          <span className="font-semibold text-slate-200">{title || `${chart.symbol} · ${chart.interval}`}</span>
-          {hover ? (
-            <span className="ml-2 font-mono">
-              O {hover.open?.toFixed(dec)} H {hover.high?.toFixed(dec)} L {hover.low?.toFixed(dec)} C {hover.close?.toFixed(dec)}
+        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+          <span className="font-semibold text-slate-200">{title || `${symbol} · ${tfLabel(analysisTf)}`}</span>
+          {liveOn && <LiveBadge feed={feed} dec={dec} />}
+          {bar && (
+            <span className="font-mono">
+              O {bar.open?.toFixed(dec)} H {bar.high?.toFixed(dec)} L {bar.low?.toFixed(dec)} C {bar.close?.toFixed(dec)}
+              {chg != null && (
+                <span className={chg >= 0 ? "ml-1 text-emerald-400" : "ml-1 text-red-400"}>
+                  {chg >= 0 ? "+" : ""}{chg.toFixed(2)}%
+                </span>
+              )}
             </span>
-          ) : (
-            <span className="ml-2">times in your local zone · data UTC</span>
           )}
         </div>
-        <div className="flex flex-wrap gap-1">
+        <div className="flex flex-wrap items-center gap-1">
+          {TIMEFRAMES.map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => setTf(k)}
+              className={`${btn} ${tf === k ? "border-sky-500 bg-sky-500/20 text-sky-200" : "border-slate-700 text-slate-400 hover:text-slate-200"}`}
+              title={k === analysisTf && hasAnalysis ? "Timeframe the analysis was made on" : `Switch to ${label}`}
+            >
+              {label}{k === analysisTf && hasAnalysis ? "•" : ""}
+            </button>
+          ))}
+          <span className="mx-1 h-4 w-px bg-slate-700" />
+          <button type="button" className={`${btn} border-slate-700 text-slate-400 hover:text-slate-200`} onClick={() => apiRef.current?.timeScale().scrollToRealTime()} title="Jump to the latest candle">Latest</button>
+          <button type="button" className={`${btn} border-slate-700 text-slate-400 hover:text-slate-200`} onClick={() => apiRef.current?.timeScale().fitContent()} title="Show every candle">Fit</button>
+          <button type="button" className={`${btn} border-slate-700 text-slate-400 hover:text-slate-200`} onClick={snapshot} title="Download the chart as an image">Snapshot</button>
+          <button type="button" className={`${btn} border-slate-700 text-slate-400 hover:text-slate-200`} onClick={toggleFull}>{full ? "Exit full screen" : "Full screen"}</button>
+        </div>
+      </div>
+      {hasAnalysis && (
+        <div className="flex flex-wrap items-center gap-1 border-b border-slate-800 px-3 py-1.5">
           {LAYERS.map(([k, label]) => (k !== "wait" || wait) && (
             <button
               key={k}
@@ -253,63 +450,24 @@ export default function AnalysisChart({ chart, height = 420, showAfter = true, t
               {label.split(" (")[0]}
             </button>
           ))}
+          {tf !== analysisTf && (
+            <span className="ml-1 text-[11px] text-amber-300/80">
+              Analysis made on {tfLabel(analysisTf)}; its zones and levels are drawn on this {tfLabel(tf)} chart.
+            </span>
+          )}
         </div>
-      </div>
-      <div ref={boxRef} className="w-full" style={{ height }} />
-      {wait && <WaitingPanel wait={wait} dec={dec} />}
-      <Legend />
-    </div>
-  );
-}
-
-function WaitingPanel({ wait, dec }) {
-  const lp = wait.limit_plan;
-  return (
-    <div className="border-t border-slate-800 bg-yellow-500/5 px-3 py-3 text-sm">
-      <div className="mb-1 text-xs font-semibold uppercase tracking-wide text-yellow-300">
-        Waiting for confirmation — {wait.direction}
-      </div>
-      {wait.conditions?.length ? (
-        <ol className="list-inside list-decimal space-y-0.5 text-slate-200">
-          {wait.conditions.map((c, i) => (
-            <li key={i}>
-              {c.label} <span className="text-xs text-slate-400">({c.detail})</span>
-            </li>
-          ))}
-        </ol>
-      ) : (
-        <p className="text-slate-300">{wait.summary}</p>
       )}
-      {wait.other_reasons?.length > 0 && (
-        <p className="mt-1 text-xs text-slate-500">Also blocking: {wait.other_reasons.join(" · ")}</p>
-      )}
-      {lp && (
-        <div className={`mt-2 rounded border px-3 py-2 ${lp.acceptable ? "border-orange-500/40 bg-orange-500/5" : "border-slate-700"}`}>
-          <div className="text-xs font-semibold text-orange-300">Enter now as a pending order: {lp.order}</div>
-          <div className="mt-1 grid grid-cols-2 gap-x-4 font-mono text-xs text-slate-200 sm:grid-cols-4">
-            <span>Entry {lp.entry.toFixed(dec)}</span>
-            <span className="text-red-300">SL {lp.stop_loss.toFixed(dec)} ({lp.sl_pips}p)</span>
-            <span className="text-green-300">TP {lp.take_profit.toFixed(dec)} ({lp.tp_pips}p)</span>
-            <span>R:R 1:{lp.risk_reward}</span>
+      <div className="relative">
+        <div ref={boxRef} className="w-full" style={{ height: chartHeight }} />
+        {!data.length && (
+          <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-500">
+            {remote.key === remoteKey && remote.error ? `Could not load ${tfLabel(tf)} candles: ${remote.error}` : `Loading ${tfLabel(tf)} candles…`}
           </div>
-          <p className="mt-1 text-[11px] text-slate-400">{lp.note}</p>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function Legend() {
-  const items = [
-    ["bg-green-500/40", "Bullish OB"], ["bg-red-500/40", "Bearish OB"], ["bg-sky-400/40", "Bull FVG"],
-    ["bg-pink-400/40", "Bear FVG"], ["bg-yellow-500/40", "Breaker / wait zone"], ["bg-purple-500/40", "OTE"],
-  ];
-  return (
-    <div className="flex flex-wrap gap-3 border-t border-slate-800 px-3 py-2 text-[11px] text-slate-500">
-      {items.map(([c, l]) => (
-        <span key={l} className="flex items-center gap-1"><span className={`inline-block h-2.5 w-2.5 rounded-sm ${c}`} />{l}</span>
-      ))}
-      <span>▲▼ BOS/CHoCH/MSS (* = displacement) · ● sweep · dotted = liquidity (BSL/SSL)</span>
+        )}
+      </div>
+      {wait && <WaitingPanel wait={wait} dec={dec} />}
+      {hasAnalysis && <LineGuide chart={chart} layers={layers} feed={tf === analysisTf ? feed : null} dec={dec} />}
+      {hasAnalysis && <Legend />}
     </div>
   );
 }

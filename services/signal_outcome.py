@@ -78,9 +78,13 @@ def verify_prediction_outcome(review_id: int) -> SignalOutcome | None:
         if df.empty:
             return None
 
-        window = df[(df.index >= pd.Timestamp(predicted_at)) & (df.index <= pd.Timestamp(horizon_end))]
+        # Candles are on the New York clock; predicted_at is UTC.
+        from engine.data import utc_to_data_clock
+        start = utc_to_data_clock(predicted_at)
+        end = utc_to_data_clock(horizon_end)
+        window = df[(df.index > start) & (df.index <= end)]
         if window.empty:
-            window = df[df.index >= pd.Timestamp(predicted_at)]
+            window = df[df.index > start]
 
         entry = float(row.entry_price or 0)
         tp = row.target_price
@@ -107,7 +111,7 @@ def verify_prediction_outcome(review_id: int) -> SignalOutcome | None:
             max_hold_hours=max_hold,
             spread=spread,
             slippage=slip,
-            entry_time=predicted_at,
+            entry_time=start,
         )
         outcome = _legacy_outcome_name(barrier["outcome"])
         mfe = barrier["mfe"]

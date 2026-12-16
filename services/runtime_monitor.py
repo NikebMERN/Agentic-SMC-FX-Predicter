@@ -101,13 +101,48 @@ def system_resources() -> dict:
         return {"available": False, "detail": str(exc)[:200]}
 
 
+# Exit code the local supervisor in run.py treats as "start me again".
+RESTART_EXIT_CODE = 75
+_local_restart_handler = None
+
+NOT_CONFIGURED = (
+    "Restart is not set up. SYSTEM_RESTART_WEBHOOK is not configured: on Render, copy the "
+    "service's Deploy Hook URL (Settings > Deploy Hook) into SYSTEM_RESTART_WEBHOOK. "
+    "On your own computer, start the platform with `python run.py start` (or `dev`) and "
+    "restart works without a webhook."
+)
+
+
+def register_local_restart(handler) -> None:
+    """run.py registers this when it runs under its own supervisor."""
+    global _local_restart_handler
+    _local_restart_handler = handler
+
+
+def restart_capability() -> dict:
+    if os.getenv("SYSTEM_RESTART_WEBHOOK", "").strip():
+        return {"available": True, "mode": "webhook",
+                "detail": "Sends the restart request to the deployment webhook."}
+    if _local_restart_handler is not None:
+        return {"available": True, "mode": "local",
+                "detail": "Local runner: restarts the whole platform (API, Telegram bot, monitors) "
+                          "in the same terminal. The site is back in about 10-30 seconds."}
+    return {"available": False, "mode": None, "detail": NOT_CONFIGURED}
+
+
 def request_restart(service: str, requested_by: int) -> dict:
     webhook = os.getenv("SYSTEM_RESTART_WEBHOOK", "").strip()
     if not webhook:
+        if _local_restart_handler is not None:
+            import threading
+            # Let the HTTP response reach the browser before the process restarts.
+            threading.Timer(1.5, _local_restart_handler).start()
+            return {"ok": True, "status": 202, "mode": "local",
+                    "message": "Restarting the whole local platform; back in about 10-30 seconds."}
         return {
             "ok": False,
             "status": 503,
-            "error": "SYSTEM_RESTART_WEBHOOK is not configured",
+            "error": NOT_CONFIGURED,
         }
     response = requests.post(
         webhook,

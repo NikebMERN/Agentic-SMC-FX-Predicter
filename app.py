@@ -1405,6 +1405,32 @@ def market_live(user_id, pair):
     return jsonify({"pair": sym, "quote": quote})
 
 
+@app.route("/api/market/candles/<pair>", methods=["GET"])
+@approved_user_required
+@limiter.limit("120 per minute")
+def market_candles(user_id, pair):
+    """Newest candles (with the one still forming) for the live analysis chart.
+
+    ?interval=5min&since=<epoch seconds of the last candle the page has>, or
+    ?interval=15min&count=300 for the newest bars when switching timeframe."""
+    from services.live_candles import LiveCandlesUnavailable, latest
+    try:
+        sym = _validate_market_pair(pair)
+        interval = str(request.args.get("interval") or "5min")
+        since = request.args.get("since", type=int)
+        if since and since < time.time() - 60 * 60 * 24 * 60:
+            since = None  # far older than the chart window: just send the newest candles
+        count = request.args.get("count", type=int)
+        return jsonify(latest(sym, interval, since, count))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except LiveCandlesUnavailable as exc:
+        return jsonify({"error": f"Live candles unavailable: {exc}"}), 503
+    except Exception:
+        log.exception("live candles failed for %s", pair)
+        return jsonify({"error": "Live candles unavailable right now."}), 503
+
+
 def _validate_market_pair(pair: str) -> str:
     sym = normalize_symbol(pair)
     supported = {normalize_symbol(p) for p in get_supported_pairs()}

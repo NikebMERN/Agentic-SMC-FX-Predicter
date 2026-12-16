@@ -11,7 +11,7 @@ import pandas as pd
 from db.models import DetectedSignal, MarketVerification, PredictionReview
 from db.session import SessionLocal
 from engine.confluence import ACTION_BUY, ACTION_NO_TRADE, ACTION_SELL, ACTION_WAIT
-from engine.data import get_data
+from engine.data import get_data, utc_to_data_clock
 from services.feedback_fields import split_feedback_fields
 from services.training_service import reconcile_training_record
 from services.user_access import FEEDBACK_DUE_HOURS
@@ -37,9 +37,11 @@ def is_trade_signal(action: str | None) -> bool:
     return bool(action and action not in NON_TRADE_ACTIONS)
 
 
+# How long after the signal the market is watched to judge it. Intraday traders care
+# about the next 2 hours; the verdict uses the AVERAGE price over that window.
 HORIZON_HOURS = {
     "scalping": 1,
-    "intraday": 4,
+    "intraday": 2,
     "swing": 24,
 }
 
@@ -79,7 +81,13 @@ def verify_candles(
     atr: float,
     sideways_atr_multiplier: float | None = None,
 ) -> dict:
-    """Candle-based MFE/MAE with invalidation-first logic."""
+    """Judge a signal on the candles after it.
+
+    Order of checks, per candle: stop (invalidation) hit first = wrong; target hit =
+    right. If neither is hit, the direction is the AVERAGE close over the window versus
+    entry (beyond a small ATR-based dead zone): same direction as the trade = right,
+    opposite = wrong, flat = neutral. Average, not the last close, so one spike at the
+    end of the window does not decide the result."""
     if candles.empty or entry <= 0:
         raise ValueError("Insufficient candle data for verification")
 
@@ -87,6 +95,7 @@ def verify_candles(
     mfe = 0.0
     mae = 0.0
     invalidation_hit = False
+    target_hit = False
     is_bull = predicted_action in BULLISH_ACTIONS
     is_bear = predicted_action in BEARISH_ACTIONS
 
@@ -102,6 +111,7 @@ def verify_candles(
                 break
             if target is not None and high >= target:
                 mfe = max(mfe, fav)
+                target_hit = True
                 break
         elif is_bear:
             fav = entry - low
@@ -112,6 +122,7 @@ def verify_candles(
                 break
             if target is not None and low <= target:
                 mfe = max(mfe, fav)
+                target_hit = True
                 break
         else:
             fav_up = high - entry
@@ -123,9 +134,14 @@ def verify_candles(
         mae = max(mae, adv)
 
     end_price = float(candles["Close"].iloc[-1])
-    change = (end_price - entry) / entry
+    average_price = float(candles["Close"].astype(float).mean())
+    change = (average_price - entry) / entry
     if invalidation_hit and (is_bull or is_bear):
         actual_direction = "INVALIDATED"
+    elif target_hit and is_bull:
+        actual_direction = "UP"
+    elif target_hit and is_bear:
+        actual_direction = "DOWN"
     else:
         actual_direction = _direction_from_change(change, threshold)
 
@@ -162,6 +178,9 @@ def verify_candles(
     return {
         "start_price": entry,
         "end_price": end_price,
+        "average_price": round(average_price, 6),
+        "target_hit": target_hit,
+        "candles": int(len(candles)),
         "max_favorable_excursion": round(mfe, 6),
         "max_adverse_excursion": round(mae, 6),
         "actual_direction": actual_direction,
@@ -333,8 +352,12 @@ def create_review(
         db.close()
 
 
-def verify_single_review(review_id: int) -> bool:
-    """Run candle verification for one review (used after feedback or on schedule)."""
+def verify_single_review(review_id: int, *, force: bool = False) -> bool:
+    """Run candle verification for one review once its window is over.
+
+    Called on schedule and after user feedback; before the window has passed it does
+    nothing (a verdict on 10 minutes of a 2-hour window would be wrong). force=True is
+    for tests and admin tools only."""
     db = SessionLocal()
     try:
         row = db.query(PredictionReview).filter(PredictionReview.id == review_id).first()
@@ -349,16 +372,20 @@ def verify_single_review(review_id: int) -> bool:
         if not row or row.status not in ("pending", "awaiting_feedback"):
             return False
 
+        horizon_key, horizon_hours = parse_horizon(row.horizon)
+        predicted_at = row.predicted_at or datetime.utcnow()
+        if not force and datetime.utcnow() < predicted_at + timedelta(hours=horizon_hours):
+            return False  # window not over yet; the scheduler verifies it later
         try:
-            horizon_key, horizon_hours = parse_horizon(row.horizon)
             df, _ = get_data(row.symbol, row.interval, fetch=True)
-            predicted_at = row.predicted_at or datetime.utcnow()
-            horizon_end = predicted_at + timedelta(hours=horizon_hours)
-            window = df[(df.index >= pd.Timestamp(predicted_at)) & (df.index <= pd.Timestamp(horizon_end))]
+            # Candles are on the New York clock; predicted_at is UTC.
+            start = utc_to_data_clock(predicted_at)
+            end = start + pd.Timedelta(hours=horizon_hours)
+            window = df[(df.index > start) & (df.index <= end)]
             if window.empty:
-                window = df[df.index >= pd.Timestamp(predicted_at)]
-            if window.empty:
-                window = df.tail(max(10, horizon_hours * 4))
+                raise ValueError(
+                    f"no {row.interval} candles between {start} and {end} (New York time) yet"
+                )
             atr = float((window["High"] - window["Low"]).mean()) if len(window) else 0.001
             from services.threshold_service import resolve_thresholds_model
             v_thresholds = resolve_thresholds_model(row.symbol, row.interval, row.horizon or "intraday")
@@ -392,10 +419,11 @@ def verify_single_review(review_id: int) -> bool:
                 outcome=result["outcome"],
                 invalidation_hit=result["invalidation_hit"],
                 verified_at=datetime.utcnow(),
-                method="candle_mfe_mae",
+                method=f"avg_close_{horizon_hours}h",
             ))
 
-        row.actual_price = result["end_price"]
+        # The price the verdict is based on: the average over the window.
+        row.actual_price = result["average_price"]
         row.actual_direction = result["actual_direction"]
         row.was_correct = result["was_correct"]
         row.evaluated_at = datetime.utcnow()
