@@ -21,12 +21,35 @@ def _normalize_database_url(url: str | None) -> tuple[str | None, str | None]:
         url = url.replace("mysql://", "mysql+pymysql://", 1)
     parsed = urlsplit(url)
     ssl_mode = None
+    verify_flags = set()
     query_params = []
     for key, value in parse_qsl(parsed.query, keep_blank_values=True):
-        if key.lower().replace("_", "-") == "ssl-mode":
+        norm_key = key.lower().replace("_", "-")
+        if norm_key in {"ssl-mode", "sslmode"}:
             ssl_mode = value.strip().lower() or None
             continue
+        # TiDB Cloud's "Connect" dialog gives ssl_ca=/etc/ssl/cert.pem&ssl_verify_cert=true
+        # &ssl_verify_identity=true. That CA path does not exist in slim images: map these
+        # to our ssl-mode handling (certifi CA bundle) instead of passing them to PyMySQL.
+        if norm_key in {"ssl-verify-cert", "ssl-verify-identity", "ssl-ca", "ssl"}:
+            if value.strip().lower() not in {"false", "0", "no", "off"}:
+                verify_flags.add(norm_key)
+            continue
         query_params.append((key, value))
+    if ssl_mode is None and verify_flags:
+        ssl_mode = (
+            "verify-ca"
+            if verify_flags == {"ssl-verify-cert"}
+            else "verify-identity"
+        )
+    # An explicit DATABASE_SSL_MODE environment variable wins over the URL.
+    env_mode = (os.getenv("DATABASE_SSL_MODE") or "").strip().lower()
+    if env_mode:
+        ssl_mode = env_mode
+    # TiDB Cloud refuses unencrypted connections: never connect to it without TLS.
+    host = (parsed.hostname or "").lower()
+    if ssl_mode is None and host.endswith(".tidbcloud.com"):
+        ssl_mode = "verify-identity"
     normalized_url = urlunsplit(parsed._replace(query=urlencode(query_params)))
     return normalized_url, ssl_mode
 
