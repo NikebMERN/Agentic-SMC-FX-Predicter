@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _services():
-    blueprint = yaml.safe_load((ROOT / "render.yaml").read_text(encoding="utf-8"))
+    blueprint = yaml.safe_load((ROOT / "deploy" / "render.multi-service.yaml").read_text(encoding="utf-8"))
     return {service["name"]: service for service in blueprint["services"]}
 
 

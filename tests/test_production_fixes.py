@@ -67,7 +67,7 @@ def test_admin_logs_support_server_side_filters(client, admin_token, monkeypatch
 
 
 def test_render_uses_separate_always_on_api_and_worker():
-    text = __import__("pathlib").Path("render.yaml").read_text(encoding="utf-8")
+    text = __import__("pathlib").Path("deploy/render.multi-service.yaml").read_text(encoding="utf-8")
     assert "type: web" in text
     assert "type: worker" in text
     assert "gunicorn --config deploy/gunicorn.conf.py app:app" in text

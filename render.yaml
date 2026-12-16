@@ -1,9 +1,21 @@
+# SmartFlow on Render: ONE service runs everything.
+#
+#   website /app/ + admin /admin/ + API
+#   + outcome monitor (verdicts, paper wallet, WAIT -> READY TO ENTER alerts)
+#   + scheduler (retraining, alert scan, drift) + Telegram bot
+#
+# SINGLE_SERVICE=true makes gunicorn run exactly one worker process and start the
+# background services inside it (deploy/gunicorn.conf.py), so the bot and the monitors
+# run once. Rate limits are kept in memory (exact with one process), so no Redis is needed.
+# To scale out later, use deploy/render.multi-service.yaml.
 services:
   - type: web
-    name: smartflow-api
+    name: smartflow
     runtime: docker
+    # The analysis engine (pandas, scikit-learn) and nightly retraining need memory:
+    # start with standard. Starter is cheaper but may restart with "out of memory".
     plan: standard
-    numInstances: 2
+    numInstances: 1  # must stay 1: a second instance would run a second bot
     dockerfilePath: ./Dockerfile
     preDeployCommand: python run.py migrate
     dockerCommand: gunicorn --config deploy/gunicorn.conf.py app:app
@@ -11,12 +23,20 @@ services:
     maxShutdownDelaySeconds: 60
     autoDeployTrigger: checksPass
     envVars:
+      - key: SINGLE_SERVICE
+        value: "true"
       - key: APP_ENV
         value: production
       - key: SERVICE_ROLE
-        value: api
-      - key: BACKGROUND_SERVICES_ENABLED
-        value: "false"
+        value: all
+      - key: TELEGRAM_BOT_ENABLED
+        value: "true"
+      - key: WEB_SIGNALS_TO_TELEGRAM
+        value: "true"
+      - key: RATELIMIT_STORAGE_URI
+        value: memory://
+      - key: GUNICORN_THREADS
+        value: "8"
       - key: LIVE_TRADING
         value: "false"
       - key: PAPER_TRADING
@@ -27,27 +47,17 @@ services:
         value: intraday
       - key: DATA_INTERVAL
         value: 5min
+      - key: OANDA_ENV
+        value: practice
       - key: LOG_FORMAT
         value: json
       - key: LOG_TO_FILE
         value: "false"
       - key: MODEL_ARTIFACT_DIR
         value: /app/model
-      # The API runs analyses, scans and the live chart itself: it needs price data.
-      - key: OANDA_API_KEY
-        sync: false
-      - key: OANDA_ENV
-        value: practice
-      - key: ALPHA_VANTAGE_API_KEY
-        sync: false
-      # Sends web signals and alerts to linked Telegram chats. Polling stays in
-      # smartflow-telegram only (TELEGRAM_BOT_ENABLED=false here).
-      - key: TELEGRAM_BOT_TOKEN
-        sync: false
-      - key: TELEGRAM_BOT_ENABLED
-        value: "false"
-      - key: WEB_SIGNALS_TO_TELEGRAM
-        value: "true"
+      - key: ARTIFACT_S3_PREFIX
+        value: smartflow
+      # ---- secrets: Render asks for these when you create the Blueprint ----
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY
@@ -57,6 +67,12 @@ services:
       - key: ADMIN_PASSWORD
         sync: false
       - key: CORS_ORIGINS
+        sync: false
+      - key: OANDA_API_KEY
+        sync: false
+      - key: ALPHA_VANTAGE_API_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: SMTP_HOST
         sync: false
@@ -68,190 +84,18 @@ services:
         sync: false
       - key: SMTP_FROM
         sync: false
+      # ---- optional: leave empty ----
       - key: ARTIFACT_S3_BUCKET
         sync: false
       - key: ARTIFACT_S3_ENDPOINT_URL
         sync: false
       - key: ARTIFACT_S3_REGION
         sync: false
-      - key: ARTIFACT_S3_PREFIX
-        value: smartflow
       - key: AWS_ACCESS_KEY_ID
         sync: false
       - key: AWS_SECRET_ACCESS_KEY
         sync: false
-      - key: REDIS_URL
-        fromService:
-          type: keyvalue
-          name: smartflow-cache
-          property: connectionString
-      - key: RATELIMIT_STORAGE_URI
-        fromService:
-          type: keyvalue
-          name: smartflow-cache
-          property: connectionString
       - key: SENTRY_DSN
         sync: false
       - key: SYSTEM_RESTART_WEBHOOK
         sync: false
-
-  - type: worker
-    name: smartflow-worker
-    runtime: docker
-    plan: standard
-    dockerfilePath: ./Dockerfile
-    dockerCommand: python run.py ai-worker
-    maxShutdownDelaySeconds: 120
-    autoDeployTrigger: checksPass
-    envVars:
-      - key: APP_ENV
-        value: production
-      - key: SERVICE_ROLE
-        value: ai-worker
-      - key: BACKGROUND_SERVICES_ENABLED
-        value: "true"
-      - key: TELEGRAM_BOT_ENABLED
-        value: "false"
-      - key: LIVE_TRADING
-        value: "false"
-      - key: PAPER_TRADING
-        value: "true"
-      - key: AUTO_OPEN_TRADES
-        value: "false"
-      - key: TRADE_PROFILE
-        value: intraday
-      - key: DATA_INTERVAL
-        value: 5min
-      - key: LOG_FORMAT
-        value: json
-      - key: LOG_TO_FILE
-        value: "false"
-      - key: MODEL_ARTIFACT_DIR
-        value: /app/model
-      - key: DATABASE_URL
-        sync: false
-      - key: SECRET_KEY
-        sync: false
-      - key: TELEGRAM_BOT_TOKEN
-        sync: false
-      - key: OANDA_API_KEY
-        sync: false
-      - key: ALPHA_VANTAGE_API_KEY
-        sync: false
-      - key: ARTIFACT_S3_BUCKET
-        sync: false
-      - key: ARTIFACT_S3_ENDPOINT_URL
-        sync: false
-      - key: ARTIFACT_S3_REGION
-        sync: false
-      - key: ARTIFACT_S3_PREFIX
-        value: smartflow
-      - key: AWS_ACCESS_KEY_ID
-        sync: false
-      - key: AWS_SECRET_ACCESS_KEY
-        sync: false
-      - key: SENTRY_DSN
-        sync: false
-      - key: REDIS_URL
-        fromService:
-          type: keyvalue
-          name: smartflow-cache
-          property: connectionString
-
-  - type: worker
-    name: smartflow-telegram
-    runtime: docker
-    plan: standard
-    dockerfilePath: ./Dockerfile
-    dockerCommand: python run.py telegram-worker
-    maxShutdownDelaySeconds: 60
-    autoDeployTrigger: checksPass
-    envVars:
-      - key: APP_ENV
-        value: production
-      - key: SERVICE_ROLE
-        value: telegram
-      - key: LOG_FORMAT
-        value: json
-      - key: LOG_TO_FILE
-        value: "false"
-      - key: DATABASE_URL
-        sync: false
-      - key: SECRET_KEY
-        sync: false
-      - key: TELEGRAM_BOT_TOKEN
-        sync: false
-      - key: TELEGRAM_BOT_ENABLED
-        value: "true"
-      - key: SENTRY_DSN
-        sync: false
-      - key: REDIS_URL
-        fromService:
-          type: keyvalue
-          name: smartflow-cache
-          property: connectionString
-
-  - type: worker
-    name: smartflow-scheduler
-    runtime: docker
-    plan: standard
-    dockerfilePath: ./Dockerfile
-    dockerCommand: python run.py scheduler
-    maxShutdownDelaySeconds: 120
-    autoDeployTrigger: checksPass
-    envVars:
-      - key: APP_ENV
-        value: production
-      - key: SERVICE_ROLE
-        value: scheduler
-      - key: BACKGROUND_SERVICES_ENABLED
-        value: "true"
-      - key: LIVE_TRADING
-        value: "false"
-      - key: PAPER_TRADING
-        value: "true"
-      - key: AUTO_OPEN_TRADES
-        value: "false"
-      - key: TRADE_PROFILE
-        value: intraday
-      - key: DATA_INTERVAL
-        value: 5min
-      - key: LOG_FORMAT
-        value: json
-      - key: LOG_TO_FILE
-        value: "false"
-      - key: MODEL_ARTIFACT_DIR
-        value: /app/model
-      - key: DATABASE_URL
-        sync: false
-      - key: SECRET_KEY
-        sync: false
-      - key: OANDA_API_KEY
-        sync: false
-      - key: ALPHA_VANTAGE_API_KEY
-        sync: false
-      - key: ARTIFACT_S3_BUCKET
-        sync: false
-      - key: ARTIFACT_S3_ENDPOINT_URL
-        sync: false
-      - key: ARTIFACT_S3_REGION
-        sync: false
-      - key: ARTIFACT_S3_PREFIX
-        value: smartflow
-      - key: AWS_ACCESS_KEY_ID
-        sync: false
-      - key: AWS_SECRET_ACCESS_KEY
-        sync: false
-      - key: SENTRY_DSN
-        sync: false
-      - key: REDIS_URL
-        fromService:
-          type: keyvalue
-          name: smartflow-cache
-          property: connectionString
-
-  - type: keyvalue
-    name: smartflow-cache
-    plan: standard
-    ipAllowList: []
-    maxmemoryPolicy: noeviction

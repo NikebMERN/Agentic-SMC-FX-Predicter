@@ -104,7 +104,7 @@ def test_job_monitoring_endpoint(client, admin_token):
 
 
 def test_render_services_share_production_redis():
-    text = __import__("pathlib").Path("render.yaml").read_text(encoding="utf-8")
+    text = __import__("pathlib").Path("deploy/render.multi-service.yaml").read_text(encoding="utf-8")
     assert "type: keyvalue" in text
     assert "name: smartflow-cache" in text
     assert text.count("key: REDIS_URL") == 4

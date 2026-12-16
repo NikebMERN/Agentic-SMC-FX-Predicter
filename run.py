@@ -582,7 +582,7 @@ def production_config_issues(role: str | None = None) -> list[str]:
         issues.append("DATABASE_URL uses SQLite - use MySQL for production.")
     if validate_api and (not ADMIN_PASSWORD or is_weak_password(ADMIN_PASSWORD)):
         issues.append("ADMIN_PASSWORD is missing or weak - set a strong bootstrap password.")
-    if validate_api and RATELIMIT_STORAGE_URI == "memory://":
+    if validate_api and RATELIMIT_STORAGE_URI == "memory://" and not single_service_mode():
         issues.append("RATELIMIT_STORAGE_URI uses memory:// - use Redis in production.")
     provider = (DATA_PROVIDER or "auto").lower()
     if validate_market_data and provider == "oanda" and not OANDA_API_KEY:
@@ -847,6 +847,62 @@ def start_background_services():
     start_health_monitor()
     start_scheduler()
     start_bot_thread()
+
+
+def single_service_mode() -> bool:
+    """SINGLE_SERVICE=true: one Render service runs the API, monitors, scheduler and the
+    Telegram bot in one process (gunicorn with exactly one worker)."""
+    return os.getenv("SINGLE_SERVICE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+_single_service_started = False
+_single_service_lock = threading.Lock()
+
+
+def start_single_service_background() -> None:
+    """Start everything the separate worker services used to run, once per process:
+    outcome monitor (verdicts, paper wallet, WAIT->ready alerts), health monitor, the
+    scheduler (retraining, alert scan, drift), the Telegram bot, and the loop that retries
+    queued notifications and records heartbeats for the admin Operations page."""
+    global _single_service_started
+    with _single_service_lock:
+        if _single_service_started:
+            return
+        _single_service_started = True
+
+    from services.outcome_monitor import start_outcome_monitor
+    from services.health_monitor import start_health_monitor
+
+    start_outcome_monitor()
+    start_health_monitor()
+    scheduler = start_scheduler()
+    bot_thread = start_bot_thread()
+
+    def platform_loop() -> None:
+        from services.notification_queue import process_pending
+        from services.runtime_monitor import record_heartbeat
+        while not _shutdown_event.is_set():
+            try:
+                record_heartbeat("ai-worker", {"mode": "single-service"})
+                if scheduler is not None and scheduler.running:
+                    record_heartbeat("scheduler", {"mode": "single-service"})
+                if bot_thread is not None and bot_thread.is_alive():
+                    record_heartbeat("telegram", {"mode": "single-service"})
+                process_pending()
+            except Exception:
+                log.exception("Single-service background loop failed (will retry)")
+            _shutdown_event.wait(30)
+
+    threading.Thread(target=platform_loop, daemon=True, name="platform-loop").start()
+    log.info(
+        "Single-service mode: API + monitors + scheduler%s running in one process.",
+        " + Telegram bot" if bot_thread is not None else " (Telegram bot off)",
+    )
+
+
+def stop_single_service_background() -> None:
+    _shutdown_event.set()
+    _stop_monitors()
 
 
 def start_scheduler():

@@ -1,82 +1,99 @@
-# Deploy SmartFlow to Render: step by step
+# Deploy SmartFlow to Render: step by step (one service)
 
 Paper/practice mode only. `LIVE_TRADING` stays `false`; nothing sends broker orders.
 
-What gets created from `render.yaml` (one Blueprint):
+`render.yaml` creates **one** Render web service, `smartflow`, that runs everything:
 
-| Service | What it does | Runs the Telegram bot? |
-|---|---|---|
-| `smartflow-api` (web, 2 instances) | Website `/app/`, admin `/admin/`, API, analyses, live chart | No (sends messages only) |
-| `smartflow-worker` | Outcome monitor: verdicts, paper wallet, WAIT→ready alerts, delivery queue | No |
-| `smartflow-telegram` | The Telegram bot (the only copy that polls Telegram) | **Yes** |
-| `smartflow-scheduler` | Scheduled retraining and maintenance jobs | No |
-| `smartflow-cache` | Redis (Render Key Value) for rate limits and caching | No |
+- the website `/app/`, the admin panel `/admin/` and the API
+- the outcome monitor: verdicts, paper wallet, WAIT → READY TO ENTER alerts
+- the scheduler: retraining, alert scan, drift checks
+- the Telegram bot
 
-Costs: Render has no free background workers, and `render.yaml` uses the `standard` plan
-for everything. Check the monthly total on the Blueprint screen before you confirm, and
-see "Cheaper beta sizing" at the end.
+`SINGLE_SERVICE=true` makes gunicorn run exactly one worker process and start the
+background services inside it, so the bot and the monitors run once. Rate limits are kept
+in memory (exact with one process), so no Redis is needed. Keep `numInstances: 1`: a
+second instance would start a second bot. To scale out later, use
+`deploy/render.multi-service.yaml`.
+
+Cost: one paid web service. `render.yaml` uses the `standard` plan because the analysis
+engine and nightly retraining need memory; check the price on the Blueprint screen.
+`starter` is cheaper but may restart with "out of memory".
 
 ---
 
-## Step 1. Rotate every secret that was ever exposed
+## Step 1. Create a new Telegram bot (and retire the old token)
 
-Do this first; the new values go into Render in step 6.
+1. In Telegram, open **@BotFather** (blue check mark) and send `/newbot`.
+2. Send a display name, e.g. `SmartFlow Signals`.
+3. Send a username ending in `bot`, e.g. `smartflow_signals_bot` (must be unique).
+4. BotFather replies with the **token** (`123456789:AA...`). Treat it like a password: it
+   goes only into Render (step 6) or `.env`, never into chat, screenshots or git.
+5. Optional polish with BotFather: `/setdescription`, `/setabouttext`, `/setuserpic`, and
+   `/setcommands` with:
 
-1. **Telegram bot token.** In Telegram, open @BotFather → `/mybots` → your bot →
-   *API Token* → *Revoke current token*. Copy the new token.
-2. **Alpha Vantage key.** Request a new key and stop using the old one.
-3. **OANDA practice token.** Regenerate it in the OANDA practice account (Manage API Access).
-4. **Old public repo.** Delete the leaked `.env` from it (and its git history), or delete
-   the repo.
-5. **Local MySQL password.** It appeared in `logs/smartflow.log`. Change it, update `.env`,
-   and delete the old log lines.
+   ```
+   start - Start and register
+   predict - Analyze a pair, e.g. /predict EURUSD
+   best - Best pairs to trade now
+   wallet - Paper wallet balance and results
+   settings - Your analysis settings
+   link - Link your website account
+   feedback - Report a trade result
+   ```
 
-Keep the new values out of git; only `.env` (local) and Render hold them.
+6. Old bot: `/mybots` → old bot → *API Token* → **Revoke current token**, so any old copy
+   (an earlier deployment, a laptop) stops working.
 
-## Step 2. Create the free MySQL-compatible database (TiDB Cloud Starter)
+Locally, `.env` has `LOCAL_TELEGRAM_BOT=off`, so `npm start` never polls the bot that
+Render runs. To test the bot locally, make a second bot and put its token in
+`LOCAL_TELEGRAM_BOT_TOKEN` (and set `LOCAL_TELEGRAM_BOT=on`).
 
-1. Sign up at <https://tidbcloud.com> and create a **Starter** (free) cluster in the region
-   closest to your Render region (Render default: Oregon, US West).
-2. Click **Connect** → choose **General / Python (PyMySQL)**, generate a password, and note
-   host, port (4000), user (looks like `xxxx.root`) and password.
-3. Create the database: in the SQL editor run `CREATE DATABASE fx_ai;`
-4. Build the `DATABASE_URL` (URL-encode the password: `@` → `%40`, `#` → `%23`, `/` → `%2F`):
+## Step 2. Rotate the other exposed secrets
+
+- **Alpha Vantage key**: request a new one.
+- **OANDA practice token**: regenerate it (OANDA practice account → Manage API Access).
+- **Old public repo**: delete the leaked `.env` and its history, or delete the repo.
+- **Local MySQL password**: it appeared in `logs/smartflow.log`. Change it, update `.env`,
+  and delete the old log lines.
+
+## Step 3. Create the free database (TiDB Cloud Starter)
+
+1. Sign up at <https://tidbcloud.com> and create a **Starter** (free) cluster. Pick the AWS
+   region closest to your Render region (Render default: Oregon → `us-west-2`).
+2. **Connect** → *Public* endpoint → *General / PyMySQL* → **Generate password**.
+   Note host, port (`4000`), user (looks like `abc123.root`) and the password.
+3. In the TiDB **SQL Editor** run: `CREATE DATABASE fx_ai;`
+4. Build the `DATABASE_URL`. URL-encode the password (`@` → `%40`, `#` → `%23`,
+   `/` → `%2F`, `%` → `%25`):
 
    ```
    mysql+pymysql://USER:ENCODED_PASSWORD@HOST:4000/fx_ai?ssl-mode=VERIFY_IDENTITY
    ```
 
-   `ssl-mode=VERIFY_IDENTITY` makes the app encrypt the connection **and** check TiDB's
-   certificate.
-5. Optional local test before deploying (PowerShell, from the repo; nothing is written to
-   your real `.env`):
+   `ssl-mode=VERIFY_IDENTITY`: the connection is encrypted and TiDB's certificate is checked.
+5. Test it from your PC before deploying (creates the tables and the admin user in TiDB;
+   your local MySQL and `.env` are not changed):
 
    ```powershell
-   $env:DATABASE_URL = "mysql+pymysql://USER:ENCODED_PASSWORD@HOST:4000/fx_ai?ssl-mode=VERIFY_IDENTITY"; .\.venv\Scripts\python.exe run.py migrate; Remove-Item Env:DATABASE_URL
+   $env:DATABASE_URL = Read-Host "Paste the TiDB DATABASE_URL"; .\.venv\Scripts\python.exe run.py migrate; Remove-Item Env:DATABASE_URL
    ```
 
-   It creates all tables and the admin user. A fresh database starts empty: your local
-   users and history stay on your PC.
+   A fresh database starts empty. Your local users and history stay on your PC.
 
-## Step 3. Set up email (needed for password resets)
+**What to give Claude:** nothing secret. Say "TiDB is ready" and, if you like, the
+non-secret parts (host, port, user, database name). For a connection test, put the
+`DATABASE_URL` in an environment variable or a separate `.env.tidb` file yourself and say
+where it is; Claude runs the test without printing it. Never paste the password or the full
+URL into the chat.
 
-The API refuses to start in production without SMTP. A free option:
+## Step 4. Set up email (needed for password resets)
 
-- **Gmail**: turn on 2-step verification, create an *App password*, then use
+The app refuses to start in production without SMTP. A free option:
+
+- **Gmail**: turn on 2-step verification, create an *App password*, then
   `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=587`, `SMTP_USER=you@gmail.com`,
   `SMTP_PASSWORD=<app password>`, `SMTP_FROM=you@gmail.com`.
-- Or a transactional provider with a free plan (Brevo, Mailjet, Resend): use their SMTP
-  details.
-
-## Step 4. Make sure only Render will run the Telegram bot
-
-Telegram delivers messages to one running copy of a bot. Before Render starts:
-
-1. Local: `.env` contains `LOCAL_TELEGRAM_BOT=off`, so `npm start` runs the website
-   without the bot. (For local bot testing, create a second bot and put its token in
-   `LOCAL_TELEGRAM_BOT_TOKEN`.)
-2. Any older deployment (another Render service, a VPS, a laptop) that uses this bot:
-   stop it. Revoking the token in step 1 also cuts off every old copy.
+- Or a provider with a free plan (Brevo, Mailjet, Resend): use their SMTP details.
 
 ## Step 5. Push the code
 
@@ -84,25 +101,25 @@ Telegram delivers messages to one running copy of a bot. Before Render starts:
 git push origin main
 ```
 
-`render.yaml` deploys automatically only after the GitHub **CI** checks pass
-(`autoDeployTrigger: checksPass`). Check the Actions tab on GitHub is green.
+Render deploys automatically only after the GitHub **CI** checks pass
+(`autoDeployTrigger: checksPass`): check the Actions tab on GitHub is green.
 
 ## Step 6. Create the Blueprint on Render
 
 1. <https://dashboard.render.com> → **New** → **Blueprint** → connect GitHub → pick this repo.
-2. Render reads `render.yaml` and asks for every secret (`sync: false`). Fill them in:
+2. Render shows one service, `smartflow`, and asks for its secrets:
 
-| Variable | smartflow-api | smartflow-worker | smartflow-telegram | smartflow-scheduler |
-|---|:-:|:-:|:-:|:-:|
-| `DATABASE_URL` (step 2) | ✔ | ✔ | ✔ | ✔ |
-| `SECRET_KEY` (same long random value everywhere) | ✔ | ✔ | ✔ | ✔ |
-| `OANDA_API_KEY` (practice token) | ✔ | ✔ | | ✔ |
-| `ALPHA_VANTAGE_API_KEY` (optional backup) | ✔ | ✔ | | ✔ |
-| `TELEGRAM_BOT_TOKEN` (new token) | ✔ | ✔ | ✔ | |
-| `ADMIN_EMAIL`, `ADMIN_PASSWORD` (strong) | ✔ | | | |
-| `CORS_ORIGINS` = `https://smartflow-api.onrender.com` | ✔ | | | |
-| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | ✔ | | | |
-| `ARTIFACT_S3_*`, `AWS_*`, `SENTRY_DSN`, `SYSTEM_RESTART_WEBHOOK` | leave empty (optional) | | | |
+| Variable | Value |
+|---|---|
+| `DATABASE_URL` | the TiDB URL from step 3 |
+| `SECRET_KEY` | a long random value (command below) |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | your admin login (strong password) |
+| `CORS_ORIGINS` | `https://smartflow.onrender.com` (your service URL; add a custom domain later, comma-separated) |
+| `OANDA_API_KEY` | the new OANDA practice token |
+| `ALPHA_VANTAGE_API_KEY` | the new key (optional backup data source) |
+| `TELEGRAM_BOT_TOKEN` | the new bot token from step 1 |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | from step 4 |
+| `ARTIFACT_S3_*`, `AWS_*`, `SENTRY_DSN`, `SYSTEM_RESTART_WEBHOOK` | leave empty (optional) |
 
    Make a `SECRET_KEY`:
 
@@ -110,55 +127,52 @@ git push origin main
    .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(48))"
    ```
 
-   If you later add a custom domain, put it in `CORS_ORIGINS` too (comma-separated).
-3. Check the plans and the monthly total, then **Apply**.
+3. If Render named the service differently, its URL is on the service page: use that URL
+   in `CORS_ORIGINS`.
+4. Check the plan and price, then **Apply**.
 
 ## Step 7. Watch the first deploy
 
-- Each service's **Logs** tab. `smartflow-api` first runs `python run.py migrate`
-  (pre-deploy): it creates/upgrades tables, stamps Alembic at `012_wallet_positions`, and
-  creates the admin.
-- A service that stops with `Unsafe production configuration:` lists exactly which
-  variable is missing or weak. Fix it under **Environment** and redeploy.
-- `smartflow-telegram` should log `Telegram bot polling started.` once, and **no**
-  `Conflict` errors. A conflict means another copy still uses the token (step 4).
+In the service's **Logs**:
+
+- `python run.py migrate` runs first (pre-deploy): it creates the tables, stamps Alembic at
+  `012_wallet_positions` and creates the admin.
+- Then gunicorn starts and logs
+  `Single-service mode: API + monitors + scheduler + Telegram bot running in one process.`
+  and `Telegram bot polling started.`
+- `Unsafe production configuration:` lists exactly which variable is missing or weak: fix it
+  under **Environment** and redeploy.
+- A Telegram `Conflict` error means another copy uses the same token: revoke it (step 1).
 
 ## Step 8. Smoke-test the live site
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\smoke_test.py https://smartflow-api.onrender.com
+.\.venv\Scripts\python.exe scripts\smoke_test.py https://smartflow.onrender.com
 ```
 
-All checks should pass. To include sign-in, live prices and the wallet:
+With sign-in, live prices and the wallet:
 
 ```powershell
-$env:SMOKE_EMAIL = "your-admin-email"; $env:SMOKE_PASSWORD = Read-Host "Password"; .\.venv\Scripts\python.exe scripts\smoke_test.py https://smartflow-api.onrender.com --login; Remove-Item Env:SMOKE_EMAIL, Env:SMOKE_PASSWORD
+$env:SMOKE_EMAIL = Read-Host "Admin email"; $env:SMOKE_PASSWORD = Read-Host "Password"; .\.venv\Scripts\python.exe scripts\smoke_test.py https://smartflow.onrender.com --login; Remove-Item Env:SMOKE_EMAIL, Env:SMOKE_PASSWORD
 ```
 
 Then by hand:
 
-1. Open `https://smartflow-api.onrender.com/app/`, register a user, approve it in
-   `/admin/`, set a balance in Settings.
-2. Run an analysis (try XAUUSD), check the live chart ticks and the candle timer counts down.
-3. In Telegram send `/start` to the bot, link the account (`/link CODE` from the website's
-   Telegram page) and check a web analysis is copied to the chat.
-4. Accept a signal: the timing warning and ideal entry appear; the wallet shows the trade.
+1. Open `https://smartflow.onrender.com/app/`, register a user, approve it in `/admin/`,
+   set a balance in Settings.
+2. Run an analysis (try XAUUSD): the live chart ticks and the candle timer counts down.
+3. Message the new bot `/start`, link the account (`/link CODE` from the website's Telegram
+   page), and check a web analysis is copied to the chat.
+4. Accept a signal: the timing warning and the ideal entry appear; the wallet shows the trade.
+5. Admin → **Operations**: `api`, `ai-worker`, `scheduler` and `telegram` all show healthy
+   (in one-service mode they are the same process).
 
 ## Step 9. After launch
 
-- Run 2–4 weeks of paper trading with beta users and watch **Performance** before charging
-  anyone.
-- Health: `/readyz`, the admin **Operations** page, Render metrics. Add `SENTRY_DSN` for
-  error alerts.
+- Run 2–4 weeks of paper trading with beta users and watch **Performance** before
+  charging anyone.
+- Health: `/readyz`, admin **Operations**, Render metrics. Add `SENTRY_DSN` for error alerts.
+- Deploys restart the service: the bot and monitors stop for the ~1 minute the restart takes.
 - Backups: TiDB Starter keeps automatic backups; export important data regularly.
-- Models: without `ARTIFACT_S3_BUCKET`, models retrained by the scheduler stay on that
-  instance (logged as an advisory). Add S3/R2 storage before relying on retraining.
-
-## Cheaper beta sizing
-
-For a small beta you can lower costs in the Render dashboard (or in `render.yaml`):
-`smartflow-api` to 1 instance, workers to the `starter` plan, Key Value to `starter`
-(Render's free Key Value keeps data only in memory and loses it on restart: fine for rate
-limits, not for anything you need to keep). Watch memory: the analysis engine
-(pandas + scikit-learn) needs room, so if a service restarts with "out of memory",
-move it back up a plan.
+- Models retrained by the scheduler are stored inside the service and are lost on redeploy
+  unless `ARTIFACT_S3_BUCKET` (S3/R2) is set.
