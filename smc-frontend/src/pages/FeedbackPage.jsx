@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { api } from "../api/client.js";
 import { useAuth } from "../context/auth.js";
 import OutcomeFeedback from "../components/OutcomeFeedback.jsx";
+import WalletPanel from "../components/WalletPanel.jsx";
 import { outcomeLabel, tradeEntryLabel } from "../utils/feedbackLabels.js";
 import { isTradeAction } from "../utils/tradeActions.js";
 
@@ -49,6 +50,7 @@ export default function FeedbackPage() {
   const [busyId, setBusyId] = useState(null);
   const [filter, setFilter] = useState("needs_outcome");
   const [actionFilter, setActionFilter] = useState("all");
+  const [walletKey, setWalletKey] = useState(0);
 
   const load = useCallback(async () => {
     const [user, rev] = await Promise.all([api("/me"), api("/my/reviews?limit=50")]);
@@ -78,6 +80,7 @@ export default function FeedbackPage() {
         setError(res.message);
       }
       await load();
+      setWalletKey((k) => k + 1);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -107,6 +110,8 @@ export default function FeedbackPage() {
           <p className="font-medium capitalize">{me.status}</p>
         </div>
       </div>
+
+      <WalletPanel refreshKey={walletKey} />
 
       <p className="mb-4 text-sm text-slate-400">
         Rate how your trades went — successful, failed, or didn&apos;t take. Mark whether you entered a signal on the{" "}

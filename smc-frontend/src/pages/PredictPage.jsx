@@ -6,6 +6,7 @@ import ApprovedRoute from "../components/ApprovedRoute.jsx";
 import AnalysisChart from "../components/AnalysisChart.jsx";
 import AnalysisOptions from "../components/AnalysisOptions.jsx";
 import TradeEntryFeedback from "../components/TradeEntryFeedback.jsx";
+import ReadyMark from "../components/ReadyMark.jsx";
 import RiskPlanner from "../components/RiskPlanner.jsx";
 import { pipSizeFor } from "../utils/riskMath.js";
 import { isTradeAction } from "../utils/tradeActions.js";
@@ -397,6 +398,16 @@ export default function PredictPage() {
               {mtfCtx?.timeframes_used?.length > 0 && ` · ${mtfCtx.timeframes_used.join(" → ")}`}
               {d.strictness?.level && ` · ${d.strictness.level.replace("_", " ")} rules`}
             </p>
+            {d.action === "WAIT_FOR_CONFIRMATION" && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-yellow-200/90">
+                <ReadyMark action={d.action} size="lg" />
+                <span>We keep watching it. When it confirms you get a green READY TO ENTER alert here and on Telegram.</span>
+              </div>
+            )}
+            {tradeError && <p className="mt-2 text-sm text-red-400">{tradeError}</p>}
+            {tradeEntryReview && (
+              <TradeEntryFeedback review={tradeEntryReview} busy={tradeEntryBusy} onSubmit={submitTradeEntry} bar />
+            )}
             {d.relaxed_rules?.length > 0 && (
               <div className="mt-2 rounded-md border border-orange-800/60 bg-orange-950/30 p-2 text-xs text-orange-200">
                 <strong>Higher-risk signal.</strong> Your confidence setting allowed these rules to be relaxed:
@@ -449,10 +460,6 @@ export default function PredictPage() {
 
         {d && (
           <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-4">
-            {tradeError && <p className="mb-2 text-sm text-red-400">{tradeError}</p>}
-            {tradeEntryReview && (
-              <TradeEntryFeedback review={tradeEntryReview} busy={tradeEntryBusy} onSubmit={submitTradeEntry} />
-            )}
             {(() => {
               const plan = result.waiting_for?.limit_plan;
               const usePlan = !isTradeAction(d.action) && plan?.acceptable;

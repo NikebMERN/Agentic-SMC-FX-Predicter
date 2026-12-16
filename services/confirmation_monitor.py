@@ -16,7 +16,7 @@ from utils.logger import get_logger
 
 log = get_logger("services.confirmation_monitor")
 
-SCAN_MINUTES = int(os.getenv("CONFIRMATION_SCAN_MINUTES", "15"))
+SCAN_MINUTES = int(os.getenv("CONFIRMATION_SCAN_MINUTES", "5"))  # re-check each 5m candle
 WATCH_TTL_HOURS = int(os.getenv("CONFIRMATION_WATCH_TTL_HOURS", "48"))
 
 
@@ -259,7 +259,31 @@ def _confirmation_payload(row: ConfirmationWatch, result: dict) -> dict:
         "wait_reason": row.wait_reason,
         "confirmation_reason": row.confirmation_reason,
         "link": f"/confirm/{row.id}",
+        **_user_sizing(row.user_id, row.symbol, decision),
     }
+
+
+def _user_sizing(user_id: int, symbol: str, decision: dict) -> dict:
+    """Lot size, $ risk and $ reward for this user's balance and risk %, when both are set."""
+    try:
+        from engine.risk_calc import pip_calculator
+        from services.shared_profile import get_trading_profile
+        profile = get_trading_profile(user_id)
+        balance = profile.get("balance")
+        entry = decision.get("entry")
+        stop = decision.get("stop_loss") or decision.get("invalidation_price")
+        target = decision.get("take_profit") or decision.get("target_liquidity")
+        if not balance or not entry or not stop or not target:
+            return {}
+        calc = pip_calculator(symbol, entry, stop, target, balance=balance, risk_pct=profile["risk_pct"])
+        return {
+            "lot_size": calc["lot_size"], "position_size": calc["position_size"],
+            "risk_amount": calc["risk_amount"], "reward_amount": calc["reward_amount"],
+            "balance": round(float(balance), 2), "risk_pct": profile["risk_pct"],
+        }
+    except Exception as exc:
+        log.warning("confirmation sizing failed for user %s: %s", user_id, exc)
+        return {}
 
 
 def _mark_confirmed(row: ConfirmationWatch, result: dict) -> None:

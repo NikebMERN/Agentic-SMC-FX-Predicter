@@ -153,7 +153,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         + f"\n\n{DISCLAIMER}\n\n"
         "Trade: /best (what to enter now), /signal EURUSD, /pairs, /lot\n"
         "Settings: /settings, /strategy, /style, /tf, /confidence, /setbalance, /setrisk, /target\n"
-        "Account: /stats, /history, /request, /pause, /feedback, /news, /link CODE, /unlink"
+        "Account: /wallet, /stats, /history, /request, /pause, /feedback, /news, /link CODE, /unlink"
     )
     sent = await safe_reply(update.message, text, reply_markup=_pair_keyboard())
     if sent is None:
@@ -222,6 +222,19 @@ async def feedback_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_reply(update.message, "Usage: /feedback <review_id> SUCCESSFUL|FAILED|DID_NOT_TAKE")
         return
     fb = context.args[1].upper()
+    forced = len(context.args) > 2 and context.args[2].lower() in ("anyway", "force", "yes")
+    if fb == "ENTERED" and not forced:
+        from services.entry_timing import check_review
+        check = await asyncio.to_thread(check_review, user.id, review_id)
+        if check and check["level"] != "ok":
+            head = "DO NOT ENTER NOW" if check["level"] == "late" else "CAREFUL - CHECK BEFORE ENTERING"
+            await safe_reply(
+                update.message,
+                f"{head}\n" + "\n".join(f"- {r}" for r in check["reasons"])
+                + _ideal_entry_text(check)
+                + f"\n\nIf you already entered, send: /feedback {review_id} ENTERED anyway",
+            )
+            return
     ok, msg, _ = await asyncio.to_thread(submit_feedback, user.id, review_id, fb)
     await safe_reply(update.message, msg if ok else f"Could not save feedback: {msg}")
 
@@ -613,6 +626,55 @@ async def news_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_reply(update.message, f"News lookup failed: {exc}")
 
 
+def _ideal_entry_text(check: dict) -> str:
+    ideal = check.get("ideal_entry")
+    if not ideal:
+        return f"\n\n{check['ideal_note']}" if check.get("ideal_note") else ""
+    rr_now = f", 1:{ideal['rr_now']} at the current price" if ideal.get("rr_now") is not None else ""
+    return (
+        f"\n\nIDEAL ENTRY: {ideal['order']} @ {ideal['price']} "
+        f"(good zone {ideal['zone'][0]} - {ideal['zone'][1]})\n"
+        f"SL {ideal['stop_loss']}  TP {ideal['take_profit']}  R:R 1:{ideal['rr_ideal']} at ideal{rr_now}\n"
+        f"{ideal['how']}"
+    )
+
+
+async def wallet_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Paper wallet: balance, open trades and the last results (same data as the web)."""
+    from services.paper_wallet import wallet_summary
+
+    user = await _chat_user(update)
+    if not user:
+        return
+    w = await asyncio.to_thread(wallet_summary, user.id, 10)
+
+    def money(v):
+        return "n/a" if v is None else f"${v:,.2f}"
+
+    lines = [
+        "Paper wallet: " + (money(w["balance"]) if w["balance"] is not None else "balance not set - /setbalance 1000"),
+        f"Risk per trade: {w['risk_pct']}%" if w["risk_pct"] is not None else "",
+        f"Realized P&L: {money(w['realized_pnl'])} ({w['wins']} won / {w['losses']} lost)",
+    ]
+    if w["open"]:
+        lines.append("\nOpen:")
+        lines += [
+            f"- {p['symbol']} {p['side']} {p['lot_size']} lots: risk {money(p['risk_amount'])}"
+            f" -> reward {money(p['reward_amount'])}"
+            for p in w["open"]
+        ]
+    done = [p for p in w["positions"] if p["status"] in ("won", "lost")][:5]
+    if done:
+        lines.append("\nLast results:")
+        lines += [
+            f"- {p['symbol']} {p['side']} {'target' if p['status'] == 'won' else 'stop'}: "
+            f"{'+' if p['pnl'] > 0 else ''}{money(p['pnl'])} -> balance {money(p['balance_after'])}"
+            for p in done
+        ]
+    lines.append("\nMark a signal as entered to size it from your balance; the balance updates at the stop or target.")
+    await safe_reply(update.message, "\n".join(x for x in lines if x))
+
+
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     from services.shared_profile import get_preferences, get_trading_profile, user_stats
 
@@ -870,6 +932,7 @@ def build_application():
     application.add_handler(CommandHandler("target", target_command))
     application.add_handler(CommandHandler("news", news_command))
     application.add_handler(CommandHandler("stats", stats_command))
+    application.add_handler(CommandHandler("wallet", wallet_command))
     application.add_handler(CommandHandler("history", history_command))
     application.add_handler(CommandHandler("request", request_command))
     application.add_handler(CommandHandler("pause", pause_command))

@@ -16,6 +16,7 @@ import {
 import { api } from "../api/client.js";
 import PredictionHistoryChart from "../components/PredictionHistoryChart.jsx";
 import TradeEntryFeedback from "../components/TradeEntryFeedback.jsx";
+import ReadyMark from "../components/ReadyMark.jsx";
 
 const OUTCOME_COLORS = {
   correct: "#22c55e",
@@ -188,10 +189,15 @@ export default function HistoryPage() {
             const chart = chartCache[r.id];
             return (
               <div key={r.id} className="rounded-lg border border-slate-700 bg-slate-900">
-                <button
-                  type="button"
+                <div
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={open}
                   onClick={() => toggleChart(r.id)}
-                  className="flex w-full flex-wrap items-center justify-between gap-2 p-4 text-left text-sm hover:bg-slate-800/50"
+                  onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), toggleChart(r.id))}
+                  className={`flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 p-4 text-left text-sm hover:bg-slate-800/50 ${
+                    r.confirmation?.status === "confirmed" ? "border-l-4 border-green-500" : ""
+                  }`}
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-medium">{r.symbol}</span>
@@ -211,12 +217,23 @@ export default function HistoryPage() {
                     {r.conflict && (
                       <span className="rounded bg-amber-950 px-2 py-0.5 text-xs text-amber-400">Conflict</span>
                     )}
+                    <ReadyMark confirmation={r.confirmation} action={r.predicted_action} />
                   </div>
                   <span className="text-xs text-slate-500">
                     {r.predicted_at ? new Date(r.predicted_at).toLocaleString() : "—"}
                     {open ? " ▲" : " ▼"}
                   </span>
-                </button>
+                </div>
+                {(r.can_record_trade_entry || r.user_trade_entry) && (
+                  <div className="px-4 pb-3">
+                    <TradeEntryFeedback
+                      review={r}
+                      busy={busyFeedbackId === r.id}
+                      onSubmit={submitTradeEntry}
+                      bar
+                    />
+                  </div>
+                )}
                 {open && (
                   <div className="border-t border-slate-700 px-4 pb-4">
                     <div className="mt-3 grid gap-2 text-xs text-slate-400 sm:grid-cols-3">
@@ -232,12 +249,6 @@ export default function HistoryPage() {
                     </p>
                     {chartLoading === r.id && <p className="py-4 text-sm text-slate-500">Loading chart…</p>}
                     {chart && <PredictionHistoryChart data={chart} />}
-                    <TradeEntryFeedback
-                      review={r}
-                      busy={busyFeedbackId === r.id}
-                      onSubmit={submitTradeEntry}
-                      compact
-                    />
                   </div>
                 )}
               </div>

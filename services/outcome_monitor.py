@@ -111,6 +111,11 @@ def run_cycle():
         except Exception as exc:
             log.warning("abnormal-results check failed: %s", exc)
 
+    from services.paper_wallet import check_open_positions
+    settled = check_open_positions()
+    if settled:
+        log.info("Settled %d paper-wallet position(s) at stop/target", settled)
+
     from services.confirmation_monitor import scan_watches
     confirmed = scan_watches()
     if confirmed:

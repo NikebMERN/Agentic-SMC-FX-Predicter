@@ -642,3 +642,31 @@ class EquitySnapshot(Base):
     account_id = Column(Integer, ForeignKey('accounts.id', ondelete='CASCADE'), nullable=False, index=True)
     balance = Column(Float, nullable=False)
     timestamp = Column(DateTime, default=datetime.utcnow, index=True)
+
+
+class WalletPosition(Base):
+    """Paper-wallet ledger: one row per signal the user ENTERED, sized from their balance
+    and risk at entry, settled once at the stop or target (moves Account.balance)."""
+    __tablename__ = 'wallet_positions'
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    account_id = Column(Integer, ForeignKey('accounts.id', ondelete='SET NULL'), nullable=True, index=True)
+    prediction_id = Column(Integer, ForeignKey('prediction_reviews.id', ondelete='CASCADE'), nullable=False, unique=True, index=True)
+    symbol = Column(String(16), nullable=False)
+    side = Column(String(8), nullable=False)
+    entry_price = Column(Float, nullable=False)
+    stop_loss = Column(Float, nullable=False)
+    take_profit = Column(Float, nullable=False)
+    lot_size = Column(Float, nullable=False)
+    risk_amount = Column(Float, nullable=False)
+    reward_amount = Column(Float, nullable=False)
+    risk_pct = Column(Float, nullable=True)
+    balance_at_entry = Column(Float, nullable=True)
+    status = Column(String(16), nullable=False, default='open', index=True)
+    close_reason = Column(String(128), nullable=True)
+    pnl = Column(Float, nullable=True)
+    balance_before = Column(Float, nullable=True)
+    balance_after = Column(Float, nullable=True)
+    opened_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    last_checked_at = Column(DateTime, nullable=True)
+    closed_at = Column(DateTime, nullable=True)

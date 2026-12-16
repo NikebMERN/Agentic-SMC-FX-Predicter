@@ -780,6 +780,33 @@ def my_strictness_preview(user_id):
     return jsonify({"strictness": level.to_dict(), "floor": round(floor() * 100)})
 
 
+@app.route("/my/reviews/<int:review_id>/entry-check", methods=["GET"])
+@approved_user_required
+def my_entry_check(user_id, review_id):
+    """Before Accept: is it still a good time to enter? (warnings only, never blocks)"""
+    from services.entry_timing import check_review
+    out = check_review(user_id, review_id)
+    if out is None:
+        return jsonify({"error": "Signal not found"}), 404
+    return jsonify(out)
+
+
+@app.route("/my/wallet", methods=["GET"])
+@approved_user_required
+def my_wallet(user_id):
+    """Paper wallet: balance, open positions and settled results (stop/target)."""
+    from services.paper_wallet import wallet_summary
+    return jsonify(wallet_summary(user_id))
+
+
+@app.route("/my/wallet/<int:prediction_id>/enter", methods=["POST"])
+@approved_user_required
+def my_wallet_enter(user_id, prediction_id):
+    from services.paper_wallet import open_position
+    pos, msg = open_position(user_id, prediction_id)
+    return jsonify({"position": pos, "message": msg}), (200 if pos else 400)
+
+
 @app.route("/my/trading-profile", methods=["GET", "PUT"])
 @token_required
 def my_trading_profile(user_id):

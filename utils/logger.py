@@ -11,7 +11,7 @@ import os
 from logging.handlers import RotatingFileHandler
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-LOG_DIR = os.path.join(PROJECT_ROOT, "logs")
+LOG_DIR = os.getenv("LOG_DIR") or os.path.join(PROJECT_ROOT, "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()

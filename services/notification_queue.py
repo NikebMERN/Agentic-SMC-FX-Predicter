@@ -69,13 +69,16 @@ def format_confirmation_message(payload: dict) -> str:
         raw = payload.get(name)
         return "N/A" if raw in (None, "") else raw
     return (
-        f"READY TO ENTER - {value('symbol')} {value('direction')}\n"
+        f"\u2705 READY TO ENTER - {value('symbol')} {value('direction')}\n"
         f"Your waiting setup has confirmed. Check price before entering; "
         f"levels move if price has run.\n\n"
         f"Entry: {value('entry')}\nStop Loss: {value('stop_loss')}\n"
         f"Take Profit: {value('take_profit')}\nRisk Reward: {value('risk_reward')}\n"
         f"Confidence: {value('confidence')}\nLot size: {value('lot_size')}\n"
-        f"Position size: {value('position_size')}\nStrategy: {value('strategy')}\n"
+        + (f"Risk: ${payload['risk_amount']:,.2f} to make ${payload['reward_amount']:,.2f} "
+           f"(balance ${payload['balance']:,.2f}, risk {payload['risk_pct']}%)\n"
+           if payload.get("risk_amount") is not None and payload.get("balance") else "")
+        + f"Position size: {value('position_size')}\nStrategy: {value('strategy')}\n"
         f"Timeframe: {value('timeframe')}\nSession: {value('session')}\n"
         f"Trend: {value('trend')}\nConfluence score: {value('confluence_score')}\n"
         f"Confirmation reason: {value('confirmation_reason')}"
@@ -97,7 +100,7 @@ def _deliver(row: NotificationDelivery, payload: dict) -> tuple[bool, str | None
             db.close()
         note = create_notification(
             row.user_id, kind="confirmation_ready",
-            title=f"Ready to enter - {payload.get('symbol')} {payload.get('direction')}",
+            title=f"\u2705 READY TO ENTER - {payload.get('symbol')} {payload.get('direction')}",
             body=format_confirmation_message(payload), link=payload.get("link"), meta=payload,
         )
         return bool(note), None if note else "website notification insert failed"

@@ -152,4 +152,4 @@ def test_alembic_head_is_settings_text_migration():
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
-    assert ScriptDirectory.from_config(Config("alembic.ini")).get_current_head() == "011_settings_value_text"
+    assert ScriptDirectory.from_config(Config("alembic.ini")).get_current_head() == "012_wallet_positions"

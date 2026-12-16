@@ -140,6 +140,21 @@ def submit_feedback(
             market_outcome=mv.outcome if mv else None,
             conflict=bool(record and record.conflict),
         )
+        # Paper wallet: ENTERED sizes the trade from the balance; a result report settles it
+        # when the market has not already done so (see services/paper_wallet.py).
+        try:
+            from services import paper_wallet
+            if kind == "trade_entry" and fb == "ENTERED":
+                _, wallet_msg = paper_wallet.open_position(user_id, prediction_id)
+                msg = f"{msg}. {wallet_msg}"
+            elif kind == "trade_entry" and fb == "DID_NOT_TAKE":
+                paper_wallet.apply_user_report(user_id, prediction_id, "DID_NOT_TAKE")
+            elif kind == "outcome":
+                settled = paper_wallet.apply_user_report(user_id, prediction_id, fb)
+                if settled and settled.get("balance_after") is not None:
+                    msg = f"{msg}. Wallet balance is now ${settled['balance_after']:,.2f}"
+        except Exception:
+            log.exception("paper wallet update failed for prediction %s", prediction_id)
         return True, msg, existing
     except Exception:
         log.exception("submit_feedback failed")

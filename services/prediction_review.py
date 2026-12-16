@@ -483,6 +483,10 @@ def list_reviews(
         if symbol:
             q = q.filter(PredictionReview.symbol == symbol.upper())
         rows = q.limit(limit * 3 if conflicts_only or correct_only else limit).all()
+        from services.entry_timing import confirmation_for_reviews
+        watches = confirmation_for_reviews(
+            [r.id for r in rows if r.predicted_action == "WAIT_FOR_CONFIRMATION"]
+        )
         out = []
         for r in rows:
             scores = json.loads(r.scores_json) if r.scores_json else {}
@@ -542,6 +546,8 @@ def list_reviews(
                 "user_truthful": (not tr.conflict) if tr and uf and mv else None,
                 "conflict": conflict,
                 "training_ready": bool(tr and tr.admin_status == "APPROVED" and not tr.conflict),
+                # WAIT setups: watching / confirmed (ready to enter) / expired
+                "confirmation": watches.get(r.id),
             })
             if len(out) >= limit:
                 break

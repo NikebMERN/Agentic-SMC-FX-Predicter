@@ -28,6 +28,8 @@ os.environ["SIGNAL_OUTCOME_LOG"] = os.path.join(
     _tempfile.gettempdir(), f"smc_test_signal_outcomes_{os.getpid()}.jsonl"
 )
 os.environ["SPREAD_LOG_DIR"] = os.path.join(_tempfile.gettempdir(), f"smc_test_spreads_{os.getpid()}")
+# Test log lines (fake database hosts, fake Telegram users) stay out of logs/smartflow.log.
+os.environ["LOG_DIR"] = os.path.join(_tempfile.gettempdir(), f"smc_test_logs_{os.getpid()}")
 os.environ["SCAN_JOB_DIR"] = os.path.join(_tempfile.gettempdir(), f"smc_test_scan_jobs_{os.getpid()}")
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))

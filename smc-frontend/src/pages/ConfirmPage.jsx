@@ -5,6 +5,7 @@ import { useAuth } from "../context/auth.js";
 import ApprovedRoute from "../components/ApprovedRoute.jsx";
 import AnalysisChart from "../components/AnalysisChart.jsx";
 import TradeEntryFeedback from "../components/TradeEntryFeedback.jsx";
+import ReadyMark from "../components/ReadyMark.jsx";
 import { isTradeAction } from "../utils/tradeActions.js";
 
 const ACTION_COLOR = {
@@ -228,10 +229,20 @@ export default function ConfirmPage() {
         {loading && <p className="text-slate-400">Loading…</p>}
         {error && <p className="mb-3 text-sm text-red-400">{error}</p>}
 
-        {!loading && watch?.status === "waiting" && (
+        {!loading && watch?.status === "expired" && (
+          <div className="rounded-lg border border-slate-700 bg-slate-900 p-4">
+            <ReadyMark confirmation={{ status: "expired" }} size="lg" />
+            <p className="mt-2 text-sm text-slate-300">
+              {watch.symbol} never confirmed before the watch ran out. Do not enter it; run a fresh analysis instead.
+            </p>
+          </div>
+        )}
+
+        {!loading && (watch?.status === "watching" || watch?.status === "waiting") && (
           <div className="rounded-lg border border-yellow-800/50 bg-yellow-950/20 p-4">
-            <p className="font-medium text-yellow-200">
-              {watch.symbol} is still waiting for confirmation
+            <ReadyMark action="WAIT_FOR_CONFIRMATION" size="lg" />
+            <p className="mt-2 font-medium text-yellow-200">
+              {watch.symbol} is still waiting for confirmation. Do not enter yet.
             </p>
             <p className="mt-2 text-sm text-slate-300">{watch.wait_reason}</p>
             <p className="mt-3 text-xs text-slate-500">
@@ -241,9 +252,14 @@ export default function ConfirmPage() {
         )}
 
         {!loading && watch?.status === "confirmed" && step === "prompt" && (
-          <div className="rounded-lg border border-sky-800/50 bg-sky-950/20 p-4">
-            <p className="font-medium text-sky-200">
-              {watch.symbol} {watch.confirmed_action} — ready to enter
+          <div className="rounded-lg border-2 border-green-600/70 bg-green-950/20 p-4">
+            <ReadyMark
+              confirmation={{ status: "confirmed", confirmed_action: watch.confirmed_action }}
+              size="lg"
+              showLink={false}
+            />
+            <p className="mt-2 font-medium text-green-200">
+              {watch.symbol} {watch.confirmed_action}: the setup you were waiting for has confirmed.
             </p>
             <p className="mt-2 text-sm text-slate-300">
               You were waiting for: {watch.wait_reason}
@@ -275,19 +291,26 @@ export default function ConfirmPage() {
 
         {!loading && step === "ready" && result && (
           <>
+            {watch?.status === "confirmed" && (
+              <div className="mb-3">
+                <ReadyMark
+                  confirmation={{ status: "confirmed", confirmed_action: watch.confirmed_action }}
+                  size="lg"
+                  showLink={false}
+                />
+              </div>
+            )}
+            {tradeError && <p className="mb-2 text-sm text-red-400">{tradeError}</p>}
+            {tradeEntryReview && (
+              <div className="mb-3">
+                <TradeEntryFeedback review={tradeEntryReview} busy={tradeEntryBusy} onSubmit={submitTradeEntry} bar />
+              </div>
+            )}
             <DecisionSummary
               result={result}
               waitReason={watch?.wait_reason}
               confirmationReason={watch?.confirmation_reason}
             />
-            {tradeError && <p className="mt-2 text-sm text-red-400">{tradeError}</p>}
-            {tradeEntryReview && (
-              <TradeEntryFeedback
-                review={tradeEntryReview}
-                busy={tradeEntryBusy}
-                onSubmit={submitTradeEntry}
-              />
-            )}
           </>
         )}
       </div>

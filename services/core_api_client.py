@@ -104,7 +104,7 @@ def analyze_pair(
 def format_waiting_for(result: dict) -> list[str]:
     """Plain-text 'what we are waiting for' block plus the pending-order plan."""
     wait = result.get("waiting_for") or {}
-    if not wait:
+    if not isinstance(wait, dict) or not wait:
         return []
     lines = [f"WAITING FOR ({wait.get('direction', '')}):"]
     for c in (wait.get("conditions") or [])[:5]:
@@ -125,19 +125,20 @@ def format_signal_message(result: dict) -> str:
     """Telegram-oriented signal formatting with setup/confidence/plan/news."""
     from engine.pipeline import format_result_text
 
+    def as_dict(value) -> dict:
+        # Web results carry some of these as plain numbers (e.g. signal_v2.confidence = 0.63).
+        return value if isinstance(value, dict) else {}
+
     base = format_result_text(result, markdown=False)
-    pred = result.get("prediction") or {}
-    signal = result.get("signal_v2") or pred
-    setup = (signal.get("setup") if isinstance(signal, dict) else None) or pred.get("setup")
-    conf = (
-        (signal.get("confidence") if isinstance(signal, dict) else None)
-        or pred.get("confidenceBreakdown")
-    )
-    plan = (signal.get("plan") if isinstance(signal, dict) else None) or pred.get("plan")
-    news = (signal.get("news") if isinstance(signal, dict) else None) or pred.get("news") or {}
+    pred = as_dict(result.get("prediction"))
+    signal = as_dict(result.get("signal_v2")) or pred
+    setup = as_dict(signal.get("setup")) or as_dict(pred.get("setup"))
+    conf = as_dict(signal.get("confidence")) or as_dict(pred.get("confidenceBreakdown"))
+    plan = as_dict(signal.get("plan")) or as_dict(pred.get("plan"))
+    news = as_dict(signal.get("news")) or as_dict(pred.get("news"))
     lines = [base, ""]
-    decision = result.get("decision") or {}
-    strict = decision.get("strictness") or {}
+    decision = as_dict(result.get("decision"))
+    strict = as_dict(decision.get("strictness"))
     if strict.get("level"):
         lines.append(f"Rules: {strict['level'].replace('_', ' ')} (min confidence {round(strict.get('min_confidence', 0) * 100)}%)")
     if decision.get("relaxed_rules"):
@@ -168,7 +169,7 @@ def format_signal_message(result: dict) -> str:
         lines.append("Fundamentals unavailable: news source failed, calendar NOT checked")
     elif news.get("risk") and news.get("risk") != "low":
         lines.append(f"News warning: risk={news.get('risk')} items={len(news.get('items') or [])}")
-    sentiment = (signal.get("sentiment") if isinstance(signal, dict) else None) or {}
+    sentiment = as_dict(signal.get("sentiment"))
     if sentiment.get("note"):
         lines.append(f"Sentiment: {sentiment['note']}")
     lines.append("Not financial advice — probabilistic signals only.")
