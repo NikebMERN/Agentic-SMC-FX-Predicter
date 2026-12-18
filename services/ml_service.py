@@ -105,6 +105,80 @@ def predict_meta_quality(
         return None, None
 
 
+def model_choice_for(user_id: int | None, symbol: str, interval: str, trading_style: str) -> tuple[str, int | None]:
+    """("rules", None) | ("pinned", version_id) | ("latest", None) from the user's Settings."""
+    if not user_id:
+        return "latest", None
+    try:
+        from services.shared_profile import get_preferences
+        prefs = get_preferences(user_id)
+    except Exception:
+        return "latest", None
+    mode = prefs.get("model_mode") or "latest"
+    if mode == "rules":
+        return "rules", None
+    if mode == "pinned":
+        vid = (prefs.get("model_pins") or {}).get(f"{symbol.upper()}|{interval}|{trading_style}")
+        if vid:
+            return "pinned", int(vid)
+    return "latest", None
+
+
+def predict_with_version(
+    version_id: int,
+    features: MetaFeatureSnapshot,
+    symbol: str,
+    interval: str,
+    trading_style: str = "intraday",
+) -> tuple[float | None, int | None]:
+    """Score with one specific model version (a user's pinned choice). (None, None) when it
+    is not a model of this pair/timeframe/style or its files are gone."""
+    db = SessionLocal()
+    try:
+        row = db.query(ModelVersion).filter(ModelVersion.id == version_id).first()
+    finally:
+        db.close()
+    if not row or (row.symbol, row.interval, row.trading_style) != (symbol.upper(), interval, trading_style):
+        return None, None
+    try:
+        bundle = load_bundle(row.id, symbol=row.symbol, interval=row.interval, model_path=row.path or None)
+        if not bundle:
+            return None, None
+        prob = predict_quality(bundle, features)
+        return (prob, row.id) if prob is not None else (None, None)
+    except Exception:
+        log.exception("Pinned model %s failed for %s/%s", version_id, symbol, interval)
+        return None, None
+
+
+def list_models_for_users() -> list[dict]:
+    """Every trained model, grouped by pair/timeframe/style, newest first, for Settings."""
+    db = SessionLocal()
+    try:
+        rows = db.query(ModelVersion).order_by(ModelVersion.id.desc()).all()
+    finally:
+        db.close()
+    groups: dict[str, dict] = {}
+    for r in rows:
+        key = f"{r.symbol}|{r.interval}|{r.trading_style}"
+        g = groups.setdefault(key, {"key": key, "symbol": r.symbol, "interval": r.interval,
+                                    "trading_style": r.trading_style, "versions": []})
+        status = normalize_status(r.status)
+        g["versions"].append({
+            "id": r.id,
+            "name": r.display_name or f"{r.symbol} {r.interval} v{r.id}",
+            "model_type": r.model_type,
+            "status": status,
+            "is_champion": status in CHAMPION_STATUSES or bool(r.is_active),
+            "trained_at": r.created_at.isoformat() if getattr(r, "created_at", None) else None,
+            "training_records": r.training_record_count,
+            "win_rate": r.win_rate,
+            "walk_forward_score": r.walk_forward_score,
+            "precision": r.precision,
+        })
+    return sorted(groups.values(), key=lambda g: g["key"])
+
+
 def save_candidate_version(
     *,
     symbol: str,

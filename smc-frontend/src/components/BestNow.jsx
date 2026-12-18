@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
+import { confirmSpend, quotaChanged } from "./SpendConfirm.jsx";
 import { api } from "../api/client.js";
 
 const BUCKET = {
@@ -74,10 +75,16 @@ export default function BestNow() {
   }
 
   async function scan() {
+    if (!(await confirmSpend({
+      cost: 1,
+      action: "Find the best trade now",
+      detail: "Scans every pair once in your trading style. Refunded if the scan fails.",
+    }))) return;
     clearTimeout(timer.current);
     setState({ loading: true, data: null, error: "", done: 0, total: 0 });
     try {
       handle(await api("/opportunities", { method: "POST", body: "{}" }));
+      quotaChanged();
     } catch (err) {
       setState({ loading: false, data: null, error: err.message, done: 0, total: 0 });
     }

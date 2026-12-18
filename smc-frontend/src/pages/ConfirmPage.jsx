@@ -6,6 +6,7 @@ import ApprovedRoute from "../components/ApprovedRoute.jsx";
 import AnalysisChart from "../components/AnalysisChart.jsx";
 import TradeEntryFeedback from "../components/TradeEntryFeedback.jsx";
 import ReadyMark from "../components/ReadyMark.jsx";
+import { confirmSpend, quotaChanged } from "../components/SpendConfirm.jsx";
 import { isTradeAction } from "../utils/tradeActions.js";
 
 const ACTION_COLOR = {
@@ -169,10 +170,16 @@ export default function ConfirmPage() {
   }
 
   async function runFreshAnalyze() {
+    if (!(await confirmSpend({
+      cost: 1,
+      action: `Fresh analysis of ${watch?.symbol || "this setup"}`,
+      detail: "Re-runs the full analysis now instead of waiting for the next automatic check (those are free).",
+    }))) return;
     setBusy(true);
     setError("");
     try {
       const data = await api(`/my/confirmations/${id}/analyze`, { method: "POST" });
+      quotaChanged();
       setWatch(data);
       setResult(data.analyze_result || data.snapshot);
       setStep("ready");
@@ -198,13 +205,13 @@ export default function ConfirmPage() {
     }
   }
 
-  async function submitTradeEntry(reviewId, feedback) {
+  async function submitTradeEntry(reviewId, feedback, entry = null) {
     setTradeEntryBusy(true);
     setTradeError("");
     try {
       await api(`/my/reviews/${reviewId}/feedback`, {
         method: "POST",
-        body: JSON.stringify({ feedback, kind: "trade_entry" }),
+        body: JSON.stringify({ feedback, kind: "trade_entry", ...(entry ? { entry } : {}) }),
       });
       setTradeEntryReview((prev) =>
         prev ? { ...prev, can_record_trade_entry: false, user_trade_entry: feedback } : prev,

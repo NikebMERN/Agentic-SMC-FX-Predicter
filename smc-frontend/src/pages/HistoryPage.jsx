@@ -40,6 +40,7 @@ function outcomeKey(review) {
 export default function HistoryPage() {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [expandedId, setExpandedId] = useState(null);
   const [chartCache, setChartCache] = useState({});
   const [chartLoading, setChartLoading] = useState(null);
@@ -86,14 +87,16 @@ export default function HistoryPage() {
     }
   }
 
-  async function submitTradeEntry(reviewId, feedback) {
+  async function submitTradeEntry(reviewId, feedback, entry = null) {
     setBusyFeedbackId(reviewId);
     setError("");
+    setNotice("");
     try {
-      await api(`/my/reviews/${reviewId}/feedback`, {
+      const res = await api(`/my/reviews/${reviewId}/feedback`, {
         method: "POST",
-        body: JSON.stringify({ feedback, kind: "trade_entry" }),
+        body: JSON.stringify({ feedback, kind: "trade_entry", ...(entry ? { entry } : {}) }),
       });
+      setNotice(res.message || "Saved");
       const fresh = await api("/my/history?hours=24");
       setData(fresh);
     } catch (err) {
@@ -121,6 +124,11 @@ export default function HistoryPage() {
       </div>
 
       {error && <p className="mb-3 text-sm text-red-400">{error}</p>}
+      {notice && (
+        <p className="mb-3 rounded border border-green-800/60 bg-green-950/30 px-3 py-2 text-sm text-green-200">
+          {notice} · <Link to="/performance" className="underline">See performance</Link>
+        </p>
+      )}
 
       <div className="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard label="Predictions (24h)" value={stats24?.total ?? 0} />

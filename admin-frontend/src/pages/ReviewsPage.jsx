@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { api } from "../api/client.js";
 import PageAlerts from "../components/PageAlerts.jsx";
 import { usePageLoad, withNotice } from "../hooks/usePageLoad.js";
+import { useRetrain } from "../hooks/useRetrain.js";
 import {
   formatFeedbackLabel,
   formatMarketDirection,
@@ -20,6 +21,7 @@ export default function ReviewsPage() {
   const [expanded, setExpanded] = useState(null);
   const [notice, setNotice] = useState("");
   const [actionError, setActionError] = useState("");
+  const [warning, setWarning] = useState("");
   const [bulkLoading, setBulkLoading] = useState(false);
 
   const loadReviews = useCallback(async () => {
@@ -60,18 +62,27 @@ export default function ReviewsPage() {
     }
   }
 
-  async function retrain(id, promote = true) {
-    if (!confirm(promote ? "Retrain and promote model from this review?" : "Retrain without promoting?")) return;
+  const { start: startRetrain, running: retraining } = useRetrain({
+    onFinish: (run, summary) => {
+      setNotice(""); setWarning(""); setActionError("");
+      if (summary.level === "success") setNotice(summary.text);
+      else if (summary.level === "warning") {
+        setWarning(run.status === "SKIPPED"
+          ? `${summary.text} The reviews stay in "Evaluated" so you can retrain them later.`
+          : summary.text);
+      } else setActionError(summary.text);
+      reload();
+    },
+  });
+
+  async function retrain(id) {
+    if (!confirm("Retrain the meta-model for this review's pair? A new model is promoted only if it passes the walk-forward gate.")) return;
+    setNotice(""); setWarning(""); setActionError("");
     try {
-      await withNotice(
-        setNotice,
-        setActionError,
-        () => api(`/reviews/${id}/retrain`, { method: "POST", body: JSON.stringify({ promote }) }),
-        promote ? "Retrained and promoted" : "Retrained (not promoted)"
-      );
-      await reload();
-    } catch {
-      /* banner */
+      const res = await startRetrain(`/reviews/${id}/retrain`, {});
+      setNotice(`Retrain #${res.run_id} started for ${res.pairs?.join(", ") || "the pair"} — results appear here when it finishes.`);
+    } catch (e) {
+      setActionError(e.message);
     }
   }
 
@@ -85,7 +96,7 @@ export default function ReviewsPage() {
     }
   }
 
-  async function bulkRetrain({ useAll = false, promote = true } = {}) {
+  async function bulkRetrain({ useAll = false } = {}) {
     const ids = useAll ? [] : [...selected];
     if (!useAll && !ids.length) {
       setActionError("Select at least one review, or use Retrain all visible.");
@@ -97,20 +108,18 @@ export default function ReviewsPage() {
     if (!confirm(label)) return;
 
     setBulkLoading(true);
-    setActionError("");
+    setNotice(""); setWarning(""); setActionError("");
     try {
       const body = {
         use_all: useAll,
         review_ids: ids,
-        promote,
         status,
         symbol: symbolFilter.trim().toUpperCase() || undefined,
         conflicts_only: conflictsOnly,
         correct_only: correctOnly,
       };
-      const res = await api("/reviews/bulk-retrain", { method: "POST", body: JSON.stringify(body) });
-      setNotice(res.message || "Bulk retrain complete");
-      await reload();
+      const res = await startRetrain("/reviews/bulk-retrain", body);
+      setNotice(`Retrain #${res.run_id} started for ${(res.symbols || []).join(", ")} (${res.reviews_processed} review(s)) — results appear here when it finishes.`);
     } catch (e) {
       setActionError(e.message);
     } finally {
@@ -122,8 +131,9 @@ export default function ReviewsPage() {
     <div>
       <h1 className="mb-4 text-lg font-semibold">Prediction Reviews (2h)</h1>
       <p className="mb-4 text-sm text-[#8b949e]">
-        Filter evaluated outcomes, select the ones you want, and retrain in bulk (one train per symbol).
-        Training records auto-approve when user feedback matches market — only conflicts need manual review.
+        Filter evaluated outcomes and retrain the meta-model for their pairs. A retrain learns from all approved
+        {" "}training records of those pairs (not only the selected reviews) and needs enough of them — see
+        {" "}AI &amp; models → ML operations for the readiness panel. Reviews are marked "Retrain done" only when a model was trained.
       </p>
 
       <div className="mb-4 flex flex-wrap items-end gap-2">
@@ -166,31 +176,30 @@ export default function ReviewsPage() {
       <div className="mb-4 flex flex-wrap gap-2">
         <button
           type="button"
-          disabled={bulkLoading || !selected.size}
-          onClick={() => bulkRetrain({ useAll: false, promote: true })}
+          disabled={bulkLoading || retraining || !selected.size}
+          onClick={() => bulkRetrain({ useAll: false })}
           className="rounded bg-[#238636] px-3 py-1.5 text-sm text-white disabled:opacity-50"
         >
           Retrain selected ({selected.size})
         </button>
         <button
           type="button"
-          disabled={bulkLoading || !reviews.length}
-          onClick={() => bulkRetrain({ useAll: true, promote: true })}
+          disabled={bulkLoading || retraining || !reviews.length}
+          onClick={() => bulkRetrain({ useAll: true })}
           className="rounded bg-[#238636] px-3 py-1.5 text-sm text-white disabled:opacity-50"
         >
           Retrain all visible ({reviews.length})
         </button>
-        <button
-          type="button"
-          disabled={bulkLoading || !selected.size}
-          onClick={() => bulkRetrain({ useAll: false, promote: false })}
-          className="rounded border border-[#30363d] px-3 py-1.5 text-sm disabled:opacity-50"
-        >
-          Retrain selected (no promote)
-        </button>
+        {retraining && <span className="self-center text-sm text-[#58a6ff]">Retraining…</span>}
       </div>
 
-      <PageAlerts error={error || actionError} notice={notice} onClearNotice={() => setNotice("")} />
+      <PageAlerts
+        error={error || actionError}
+        notice={notice}
+        warning={warning}
+        onClearNotice={() => setNotice("")}
+        onClearWarning={() => setWarning("")}
+      />
 
       <div className="overflow-x-auto rounded-lg border border-[#30363d]">
         <table className="w-full text-sm">
@@ -244,7 +253,7 @@ export default function ReviewsPage() {
                   <td className="space-x-1 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                     {r.status === "evaluated" && (
                       <>
-                        <button type="button" onClick={() => retrain(r.id, true)} className="rounded bg-[#238636] px-2 py-0.5 text-xs text-white">Retrain</button>
+                        <button type="button" onClick={() => retrain(r.id)} disabled={retraining} className="rounded bg-[#238636] px-2 py-0.5 text-xs text-white disabled:opacity-50">Retrain</button>
                         <button type="button" onClick={() => dismiss(r.id)} className="rounded border border-[#f85149] px-2 py-0.5 text-xs text-[#f85149]">Skip</button>
                       </>
                     )}

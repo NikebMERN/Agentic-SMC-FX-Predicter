@@ -149,3 +149,127 @@ def user_performance(user_id: int | None, days: int = 90, entered_only: bool = F
         "by_pair": table(by_pair),
         "by_style": table(by_style),
     }
+
+
+def trade_performance(user_id: int, days: int = 90) -> dict:
+    """Performance of the trades the user actually took (paper-wallet positions).
+
+    Closed positions settled at the stop or target carry real P&L in dollars and the
+    risk taken, so R = pnl / risk_amount. Open positions are listed, not scored.
+    """
+    from db.models import WalletPosition
+    from services.paper_wallet import serialize
+
+    since = datetime.utcnow() - timedelta(days=days)
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(WalletPosition)
+            .filter(WalletPosition.user_id == user_id, WalletPosition.opened_at >= since)
+            .order_by(WalletPosition.opened_at.asc(), WalletPosition.id.asc())
+            .all()
+        )
+        trades = [serialize(p) for p in rows]
+    finally:
+        db.close()
+
+    closed = sorted(
+        (t for t in trades if t["status"] in ("won", "lost")),
+        key=lambda t: (t["closed_at"] or t["opened_at"] or "", t["id"]),
+    )
+    open_ = [t for t in trades if t["status"] == "open"]
+
+    equity, by_pair, by_side, by_day = [], defaultdict(lambda: [0, 0, 0.0]), defaultdict(lambda: [0, 0, 0.0]), defaultdict(float)
+    cum = cum_r = peak = max_dd = 0.0
+    peak_balance = None
+    max_dd_pct = 0.0
+    wins = losses = 0
+    streak = best_streak = worst_streak = 0
+    gross_win = gross_loss = 0.0
+    win_amounts, loss_amounts = [], []
+    for t in closed:
+        pnl = float(t["pnl"] or 0)
+        risk = float(t["risk_amount"] or 0)
+        r = round(pnl / risk, 3) if risk else 0.0
+        won = t["status"] == "won"
+        wins += won
+        losses += not won
+        cum += pnl
+        cum_r += r
+        peak = max(peak, cum)
+        max_dd = max(max_dd, peak - cum)
+        balance = t["balance_after"]
+        if balance is not None:
+            peak_balance = balance if peak_balance is None else max(peak_balance, balance)
+            if peak_balance:
+                max_dd_pct = max(max_dd_pct, (peak_balance - balance) / peak_balance * 100)
+        if pnl > 0:
+            gross_win += pnl
+            win_amounts.append(pnl)
+        elif pnl < 0:
+            gross_loss += -pnl
+            loss_amounts.append(pnl)
+        streak = (streak + 1 if streak >= 0 else 1) if won else (streak - 1 if streak <= 0 else -1)
+        best_streak, worst_streak = max(best_streak, streak), min(worst_streak, streak)
+        when = t["closed_at"] or t["opened_at"]
+        equity.append({
+            "time": when + "Z" if when and not when.endswith("Z") else when,
+            "id": t["id"],
+            "symbol": t["symbol"],
+            "side": t["side"],
+            "pnl": round(pnl, 2),
+            "r": r,
+            "cum_pnl": round(cum, 2),
+            "cum_r": round(cum_r, 3),
+            "balance": balance,
+        })
+        for bucket, key in ((by_pair, t["symbol"]), (by_side, t["side"])):
+            bucket[key][0] += won
+            bucket[key][1] += not won
+            bucket[key][2] += pnl
+        if when:
+            by_day[when[:10]] += pnl
+
+    decided = wins + losses
+
+    def table(d):
+        out = [{"key": k, "wins": v[0], "losses": v[1], "pnl": round(v[2], 2),
+                "win_rate": round(v[0] / (v[0] + v[1]), 3) if v[0] + v[1] else None} for k, v in d.items()]
+        return sorted(out, key=lambda x: -x["pnl"])
+
+    try:
+        from services.paper_wallet import wallet_summary
+        current_balance = wallet_summary(user_id, limit=1).get("balance")
+    except Exception:
+        current_balance = None
+
+    return {
+        "days": days,
+        "summary": {
+            "trades": len(trades),
+            "closed": decided,
+            "open": len(open_),
+            "wins": wins,
+            "losses": losses,
+            "win_rate": round(wins / decided, 3) if decided else None,
+            "net_pnl": round(cum, 2),
+            "net_r": round(cum_r, 2),
+            "profit_factor": round(gross_win / gross_loss, 2) if gross_loss else None,
+            "avg_win": round(sum(win_amounts) / len(win_amounts), 2) if win_amounts else None,
+            "avg_loss": round(sum(loss_amounts) / len(loss_amounts), 2) if loss_amounts else None,
+            "expectancy": round(cum / decided, 2) if decided else None,
+            "max_drawdown": round(max_dd, 2),
+            "max_drawdown_pct": round(max_dd_pct, 2),
+            "best_streak": best_streak,
+            "worst_streak": -worst_streak,
+            "balance": current_balance,
+            "open_risk": round(sum(float(t["risk_amount"] or 0) for t in open_), 2),
+            "enough_data": decided >= 20,
+        },
+        "equity": equity,
+        "daily": [{"date": k, "pnl": round(v, 2)} for k, v in sorted(by_day.items())],
+        "by_pair": table(by_pair),
+        "by_side": table(by_side),
+        "open_trades": list(reversed(open_)),
+        "recent_trades": list(reversed(closed))[:50],
+    }

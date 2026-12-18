@@ -121,6 +121,11 @@ def run_cycle():
     if confirmed:
         log.info("Notified %d confirmation watch(es)", confirmed)
 
+    from services.entry_watch import check_watches
+    entered = check_watches()
+    if entered:
+        log.info("Sent %d ENTER NOW message(s)", entered)
+
 
 def _loop():
     global _running

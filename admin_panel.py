@@ -835,27 +835,44 @@ def list_models(admin_id):
         fname = os.path.basename(path)
         if fname in db_files:
             continue
-        entry = {
-            "file": os.path.basename(path),
-            "size_kb": round(os.path.getsize(path) / 1024, 1),
-            "modified": datetime.fromtimestamp(os.path.getmtime(path)).isoformat(),
-        }
-        try:
-            bundle = joblib.load(path)
-            if isinstance(bundle, dict):
-                entry["symbol"] = bundle.get("symbol")
-                entry["interval"] = bundle.get("interval")
-                entry["metrics"] = bundle.get("metrics")
-        except Exception as exc:
-            entry["error"] = f"unreadable: {exc}"
-        models.append(entry)
+        models.append(_legacy_model_entry(path))
     return jsonify({"models": models})
+
+
+# Legacy per-pair direction models (model/SYMBOL_interval.joblib) are no longer used
+# by predictions. Reading each file's metadata means unpickling a large forest, so it
+# is cached until the file changes (the list took >10 s with ~60 files).
+_legacy_meta_cache: dict[str, tuple[tuple, dict]] = {}
+
+
+def _legacy_model_entry(path: str) -> dict:
+    stat = os.stat(path)
+    key = (stat.st_mtime, stat.st_size)
+    cached = _legacy_meta_cache.get(path)
+    if cached and cached[0] == key:
+        return dict(cached[1])
+    entry = {
+        "file": os.path.basename(path),
+        "size_kb": round(stat.st_size / 1024, 1),
+        "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+        "source": "legacy",
+    }
+    try:
+        bundle = joblib.load(path)
+        if isinstance(bundle, dict):
+            entry["symbol"] = bundle.get("symbol")
+            entry["interval"] = bundle.get("interval")
+            entry["metrics"] = bundle.get("metrics")
+    except Exception as exc:
+        entry["error"] = f"unreadable: {exc}"
+    _legacy_meta_cache[path] = (key, entry)
+    return dict(entry)
 
 
 @admin_bp.route("/admin/api/models/retrain", methods=["POST"])
 @admin_required
 def retrain_model(admin_id):
-    """Trigger scheduled meta-model retrain (never trains direction RF on request)."""
+    """Start a meta-model retrain (optionally one pair) in the background."""
     data = request.get_json(silent=True) or {}
     pairs = None
     raw_symbol = (data.get("symbol") or "").strip()
@@ -864,18 +881,28 @@ def retrain_model(admin_id):
             pairs = [normalize_symbol(raw_symbol)]
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+    return _start_retrain_response(admin_id, "retrain_model", pairs)
+
+
+def _start_retrain_response(admin_id, action, pairs, on_complete=None, extra=None):
+    """Shared by every retrain button: 202 + run_id, or 409 when one is running."""
+    from services.nightly_retrain import start_retrain
     try:
-        from services.nightly_retrain import run_retrain
-        result = run_retrain(run_type="MANUAL", pairs=pairs)
-        log_admin_action(admin_id, "retrain_model", "symbol", pairs[0] if pairs else "all", result)
-        log.info("Admin %s triggered MANUAL retrain: %s", admin_id, result.get("status"))
-        return jsonify({
-            "message": f"Meta-model retrain {result.get('status')}",
-            "result": result,
-        })
+        started = start_retrain(run_type="MANUAL", pairs=pairs, on_complete=on_complete)
     except Exception as exc:
-        log.exception("retrain failed")
-        return jsonify({"error": str(exc)}), 500
+        log.exception("could not start retrain")
+        return jsonify({"error": f"Could not start the retrain: {exc}"}), 500
+    if started.get("status") == "BUSY":
+        return jsonify({"error": started["reason"], "code": "retrain_running"}), 409
+    log_admin_action(admin_id, action, "training_run", started["run_id"], {"pairs": pairs or "all", **(extra or {})})
+    log.info("Admin %s started MANUAL retrain run %s (%s)", admin_id, started["run_id"], pairs or "all pairs")
+    return jsonify({
+        "message": "Retrain started",
+        "run_id": started["run_id"],
+        "status": "RUNNING",
+        "pairs": pairs,
+        **(extra or {}),
+    }), 202
 
 
 @admin_bp.route("/admin/api/models/<name>", methods=["DELETE"])
@@ -1364,6 +1391,19 @@ def refresh_training_records(admin_id):
     return jsonify({"message": f"Cross-checked {synced} records", "synced": synced})
 
 
+@admin_bp.route("/admin/api/training-records/approve-clean", methods=["POST"])
+@admin_required
+def approve_clean_training_records(admin_id):
+    from services.training_service import approve_clean_records
+    result = approve_clean_records()
+    log_admin_action(admin_id, "approve_clean_training_records", "training_record", None, result)
+    return jsonify({
+        "message": f"Approved {result['approved']} clean record(s)"
+        + (f"; {result['skipped']} skipped (no usable feature snapshot)" if result["skipped"] else ""),
+        **result,
+    })
+
+
 @admin_bp.route("/admin/api/training-records/<int:record_id>/review", methods=["PATCH"])
 @admin_required
 def review_training_record_route(admin_id, record_id):
@@ -1405,8 +1445,10 @@ def govern_training_record(admin_id, record_id):
             return jsonify({"error": "Training record not found"}), 404
         if tier:
             row.dataset_tier = tier
+            row.admin_locked = True  # automatic re-checks keep the admin's tier
         if "suspicious" in data:
             row.suspicious = bool(data["suspicious"])
+            row.admin_locked = True
         if "institutional_example" in data:
             row.institutional_example = bool(data["institutional_example"])
             if row.institutional_example and row.validation_score and row.validation_score >= 0.9:
@@ -1418,6 +1460,7 @@ def govern_training_record(admin_id, record_id):
             row.duplicate_of_id = target.id
             row.dataset_tier = "REJECTED"
             row.suspicious = True
+            row.admin_locked = True
         if "final_label" in data:
             row.final_label = str(data["final_label"]).lower()
         if "admin_notes" in data:
@@ -1591,70 +1634,47 @@ def list_prediction_reviews(admin_id):
 @admin_bp.route("/admin/api/reviews/<int:review_id>/retrain", methods=["POST"])
 @admin_required
 def retrain_from_review(admin_id, review_id):
-    from services.prediction_review import get_review, set_review_status
-    from services.nightly_retrain import run_retrain
+    """Retrain the meta-model for this review's pair (background run)."""
+    from services.prediction_review import get_review, mark_reviews_after_retrain
 
     review = get_review(review_id)
     if not review:
         return jsonify({"error": "Review not found"}), 404
-    data = request.get_json(silent=True) or {}
-    promote = bool(data.get("promote", True))
-    try:
-        result = run_retrain(run_type="MANUAL", pairs=[review.symbol.upper()])
-        if result.get("status") in ("FAILED",):
-            return jsonify({"error": result.get("error") or "Retrain failed"}), 422
-        set_review_status(review_id, "retrain_done")
-        log_admin_action(admin_id, "retrain_from_review", "review", review_id, {
-            "symbol": review.symbol,
-            "promote": promote,
-            "result": result,
-        })
-        return jsonify({
-            "message": f"Queued meta-model retrain for {review.symbol} from review #{review_id}",
-            "promoted": int(result.get("models_promoted") or 0) > 0,
-            "metrics": result,
-            "data_source": "scheduled_meta",
-        })
-    except Exception as exc:
-        log.exception("retrain from review failed")
-        return jsonify({"error": str(exc)}), 500
+    return _start_retrain_response(
+        admin_id, "retrain_from_review", [review.symbol.upper()],
+        on_complete=lambda result: mark_reviews_after_retrain([review_id], result),
+        extra={"review_ids": [review_id]},
+    )
 
 
 @admin_bp.route("/admin/api/reviews/bulk-retrain", methods=["POST"])
 @admin_required
 def bulk_retrain_reviews(admin_id):
-    from services.prediction_review import bulk_retrain_reviews as run_bulk
+    """Retrain the meta-model for the pairs of the selected reviews (background run)."""
+    from services.prediction_review import mark_reviews_after_retrain, select_reviews_for_retrain
 
     data = request.get_json(silent=True) or {}
     review_ids = data.get("review_ids") or []
     use_all = bool(data.get("use_all"))
-    promote = bool(data.get("promote", True))
-    symbol = (data.get("symbol") or "").strip().upper() or None
-    conflicts_only = bool(data.get("conflicts_only"))
-    correct_only = bool(data.get("correct_only"))
-    status = (data.get("status") or "evaluated").strip() or "evaluated"
-
     try:
-        result = run_bulk(
+        selected = select_reviews_for_retrain(
             review_ids=[int(x) for x in review_ids] if review_ids else None,
             use_all=use_all,
-            status=status if use_all else None,
-            symbol=symbol,
-            conflicts_only=conflicts_only,
-            correct_only=correct_only,
-            promote=promote,
+            status=(data.get("status") or "evaluated").strip() or "evaluated" if use_all else None,
+            symbol=(data.get("symbol") or "").strip().upper() or None,
+            conflicts_only=bool(data.get("conflicts_only")),
+            correct_only=bool(data.get("correct_only")),
         )
-        if result.get("error"):
-            return jsonify(result), 422
-        log_admin_action(admin_id, "bulk_retrain_reviews", "review", None, {
-            "count": result.get("reviews_processed", 0),
-            "symbols": result.get("symbols", []),
-            "promote": promote,
-        })
-        return jsonify(result)
-    except Exception as exc:
-        log.exception("bulk retrain failed")
-        return jsonify({"error": str(exc)}), 500
+    except (TypeError, ValueError):
+        return jsonify({"error": "review_ids must be numbers"}), 400
+    if selected.get("error"):
+        return jsonify(selected), 422
+    ids = selected["review_ids"]
+    return _start_retrain_response(
+        admin_id, "bulk_retrain_reviews", selected["symbols"],
+        on_complete=lambda result: mark_reviews_after_retrain(ids, result),
+        extra={"review_ids": ids, "symbols": selected["symbols"], "reviews_processed": len(ids)},
+    )
 
 
 @admin_bp.route("/admin/api/reviews/<int:review_id>/dismiss", methods=["POST"])
@@ -1899,12 +1919,16 @@ def mark_all_admin_notifications_read(admin_id):
 @admin_bp.route("/admin/api/ml/retrain-now", methods=["POST"])
 @admin_required
 def ml_retrain_now(admin_id):
-    from services.nightly_retrain import run_retrain
     data = request.get_json(silent=True) or {}
-    pairs = data.get("pairs")
-    result = run_retrain(run_type="MANUAL", pairs=pairs)
-    log_admin_action(admin_id, "ml_retrain_now", "training_run", result.get("run_id"), result)
-    return jsonify(result)
+    pairs = data.get("pairs") or None
+    if pairs is not None:
+        if not isinstance(pairs, list):
+            return jsonify({"error": "pairs must be a list of symbols"}), 400
+        try:
+            pairs = [normalize_symbol(str(p)) for p in pairs]
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+    return _start_retrain_response(admin_id, "ml_retrain_now", pairs)
 
 
 @admin_bp.route("/admin/api/ml/training-runs")
@@ -1913,6 +1937,60 @@ def ml_training_runs(admin_id):
     from services.nightly_retrain import list_training_runs
     limit = min(int(request.args.get("limit", 30)), 100)
     return jsonify({"runs": list_training_runs(limit=limit)})
+
+
+@admin_bp.route("/admin/api/ml/training-runs/<int:run_id>")
+@admin_required
+def ml_training_run(admin_id, run_id):
+    from services.nightly_retrain import get_training_run
+    run = get_training_run(run_id)
+    if not run:
+        return jsonify({"error": "Training run not found"}), 404
+    return jsonify({"run": run})
+
+
+@admin_bp.route("/admin/api/ml/training-readiness")
+@admin_required
+def ml_training_readiness(admin_id):
+    """How many approved records exist vs what a retrain needs."""
+    from services.nightly_retrain import training_readiness
+    return jsonify(training_readiness())
+
+
+# Admin-tunable retrain minimums: request field -> (settings key, low, high)
+_TRAINING_REQUIREMENT_FIELDS = {
+    "min_total_records": ("ml_min_training_records", 30, 100000),
+    "min_markets": ("ml_min_training_markets", 1, 100),
+    "min_styles": ("ml_min_training_styles", 1, 3),
+    "min_group_records": ("ml_min_group_records", 50, 100000),
+    "walk_forward_train_days": ("walk_forward_train_days", 7, 365),
+    "walk_forward_test_days": ("walk_forward_test_days", 1, 90),
+}
+
+
+@admin_bp.route("/admin/api/ml/training-requirements", methods=["PUT"])
+@admin_required
+def ml_training_requirements(admin_id):
+    """Change the retrain minimums (whole numbers inside safe bounds)."""
+    from services.nightly_retrain import training_requirements
+    data = request.get_json(silent=True) or {}
+    changes = {}
+    for field, (key, low, high) in _TRAINING_REQUIREMENT_FIELDS.items():
+        if field not in data:
+            continue
+        try:
+            value = int(data[field])
+        except (TypeError, ValueError):
+            return jsonify({"error": f"{field} must be a whole number"}), 400
+        if not low <= value <= high:
+            return jsonify({"error": f"{field} must be between {low} and {high}"}), 400
+        changes[key] = value
+    if not changes:
+        return jsonify({"error": "Nothing to update"}), 400
+    for key, value in changes.items():
+        settings.set(key, str(value))
+    log_admin_action(admin_id, "update_training_requirements", "settings", None, changes)
+    return jsonify({"message": "Training requirements saved", "requirements": training_requirements()})
 
 
 @admin_bp.route("/admin/api/ml/model-versions")

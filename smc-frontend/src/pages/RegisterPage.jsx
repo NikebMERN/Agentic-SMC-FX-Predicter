@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import PasswordField from "../components/PasswordField.jsx";
-import { api } from "../api/client.js";
+import { api, deviceId } from "../api/client.js";
 
 export default function RegisterPage() {
   const navigate = useNavigate();
@@ -16,12 +16,20 @@ export default function RegisterPage() {
     setError("");
     setSubmitting(true);
     try {
-      await api("/register", {
+      const res = await api("/register", {
         method: "POST",
-        body: JSON.stringify({ username, email, password }),
+        body: JSON.stringify({ username, email, password, device_id: deviceId() }),
       });
-      // No admin approval: go straight to sign in with the email filled in.
-      navigate("/login", { replace: true, state: { registered: true, email } });
+      navigate("/login", {
+        replace: true,
+        state: {
+          registered: true,
+          email: res.email || email,
+          verify: Boolean(res.needs_verification),
+          devCode: res.dev_code || "",
+          message: res.message,
+        },
+      });
     } catch (err) {
       setError(err.message);
     } finally {
@@ -36,6 +44,9 @@ export default function RegisterPage() {
         <input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="Username" className="mb-3 w-full rounded-md border border-slate-600 bg-slate-950 px-3 py-2 text-sm" />
         <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Email" className="mb-3 w-full rounded-md border border-slate-600 bg-slate-950 px-3 py-2 text-sm" />
         <PasswordField value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password (min 8 chars)" autoComplete="new-password" />
+        <p className="mb-3 text-xs text-slate-500">
+          We&apos;ll email you a 6-digit code to confirm your address. One free trial per person.
+        </p>
         {error && <p className="mb-3 text-sm text-red-400">{error}</p>}
         <button type="submit" disabled={submitting} className="w-full rounded-md bg-sky-600 py-2 text-sm font-medium text-white disabled:opacity-50">
           {submitting ? "Creating account..." : "Register"}

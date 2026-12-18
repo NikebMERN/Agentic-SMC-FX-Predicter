@@ -133,8 +133,8 @@ def test_telegram_redeem_merges_after_bot_start(client, admin_token):
 
 
 def test_new_user_is_active_with_trial_quota(client):
-    """Registration policy: new accounts are ACTIVE immediately with the
-    free trial quota (web and Telegram alike)."""
+    """Registration policy: new accounts are active at once (no admin approval); the free
+    trial quota arrives when the email is confirmed (one trial per person)."""
     import uuid
     from services.user_access import DEFAULT_SIGNALS_QUOTA
     suffix = uuid.uuid4().hex[:8]
@@ -144,9 +144,12 @@ def test_new_user_is_active_with_trial_quota(client):
     })
     assert reg.status_code == 201
     body = reg.get_json()
-    assert body["status"] == "active"
-    assert body["signals_remaining"] == DEFAULT_SIGNALS_QUOTA
-    assert str(DEFAULT_SIGNALS_QUOTA) in body["message"]
+    assert body["needs_verification"] is True and body["signals_remaining"] == 0
+
+    verified = client.post("/verify-email", json={"email": email, "code": body["dev_code"]})
+    assert verified.status_code == 200
+    assert verified.get_json()["signals_remaining"] == DEFAULT_SIGNALS_QUOTA
+    assert str(DEFAULT_SIGNALS_QUOTA) in verified.get_json()["message"]
 
     login = client.post("/login", json={"email": email, "password": "pw12345678"})
     assert login.status_code == 200

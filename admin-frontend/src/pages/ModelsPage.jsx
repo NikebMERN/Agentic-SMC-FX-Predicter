@@ -1,264 +1,280 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client.js";
 import PageAlerts from "../components/PageAlerts.jsx";
-import { usePageLoad, withNotice } from "../hooks/usePageLoad.js";
+import TrainingReadiness from "../components/TrainingReadiness.jsx";
+import { usePageLoad } from "../hooks/usePageLoad.js";
+import { useRetrain } from "../hooks/useRetrain.js";
+
+const metric = (value, digits = 3) => (value == null ? "—" : Number(value).toFixed(digits));
+
+function StatusBadge({ row }) {
+  if (row.is_champion) return <span className="rounded bg-[#1a3a24] px-2 py-0.5 text-xs text-[#3fb950]">CHAMPION</span>;
+  if (row.status === "retired") return <span className="text-xs text-[#8b949e]">retired</span>;
+  return <span className="text-xs text-[#58a6ff]">{row.status || "candidate"}</span>;
+}
 
 export default function ModelsPage() {
   const [symbol, setSymbol] = useState("EURUSD");
-  const [models, setModels] = useState([]);
-  const [candidates, setCandidates] = useState([]);
   const [versions, setVersions] = useState([]);
-  const [mlMode, setMlMode] = useState("fresh");
+  const [legacy, setLegacy] = useState([]);
+  const [showLegacy, setShowLegacy] = useState(false);
   const [backtest, setBacktest] = useState(null);
+  const [busy, setBusy] = useState("");
   const [refreshRunning, setRefreshRunning] = useState(false);
   const [notice, setNotice] = useState("");
+  const [warning, setWarning] = useState("");
   const [actionError, setActionError] = useState("");
+  const [readinessKey, setReadinessKey] = useState(0);
 
   const loadAll = useCallback(async () => {
-    const d = await api("/models");
-    setModels(d.models || []);
-    const c = await api("/models/candidates");
-    setCandidates(c.candidates || []);
-    const v = await api("/models/versions");
+    const [v, st] = await Promise.all([
+      api("/ml/model-versions"),
+      api("/data/refresh/status").catch(() => ({ running: false })),
+    ]);
     setVersions(v.versions || []);
-    if (v.ml_mode) setMlMode(v.ml_mode);
-    try {
-      const st = await api("/data/refresh/status");
-      setRefreshRunning(Boolean(st.running));
-    } catch {
-      /* ignore */
-    }
+    setRefreshRunning(Boolean(st.running));
   }, []);
 
   const { loading, error, reload } = usePageLoad(loadAll, []);
 
+  function clearAlerts() {
+    setNotice(""); setWarning(""); setActionError("");
+  }
+
+  const { start: startRetrain, running: retraining } = useRetrain({
+    onFinish: (_run, summary) => {
+      clearAlerts();
+      if (summary.level === "success") setNotice(summary.text);
+      else if (summary.level === "warning") setWarning(summary.text);
+      else setActionError(summary.text);
+      setReadinessKey((k) => k + 1);
+      reload();
+    },
+  });
+
   useEffect(() => {
-    if (!refreshRunning) return;
+    if (!refreshRunning) return undefined;
     const id = window.setInterval(async () => {
       try {
         const st = await api("/data/refresh/status");
-        setRefreshRunning(Boolean(st.running));
         if (!st.running) {
-          setNotice("Refresh-all completed");
-          await reload();
+          setRefreshRunning(false);
+          setNotice("Refresh of all pairs finished");
         }
       } catch {
-        /* ignore */
+        /* keep polling */
       }
     }, 3000);
     return () => window.clearInterval(id);
-  }, [refreshRunning, reload]);
+  }, [refreshRunning]);
 
-  async function runAction(fn, msg) {
+  async function run(label, fn) {
+    clearAlerts();
+    setBusy(label);
     try {
-      await withNotice(setNotice, setActionError, fn, msg);
-      await reload();
-    } catch {
-      /* banner */
-    }
-  }
-
-  async function retrain() {
-    await runAction(() => api("/models/retrain", { method: "POST", body: JSON.stringify({ symbol }) }), `${symbol} retrained`);
-  }
-
-  async function promote(versionId) {
-    if (!confirm(`Promote model version ${versionId}?`)) return;
-    await runAction(() => api(`/models/versions/${versionId}/promote`, { method: "POST" }), "Model promoted");
-  }
-
-  async function activateVersion(versionId) {
-    if (!confirm(`Activate model version ${versionId}? Predictions will use it when ML mode is "activated version".`)) return;
-    await runAction(() => api(`/models/versions/${versionId}/promote`, { method: "POST" }), `Version ${versionId} activated`);
-  }
-
-  async function renameVersion(version) {
-    const name = window.prompt("Model display name", version.name || "");
-    if (!name?.trim()) return;
-    await runAction(
-      () => api(`/models/versions/${version.id}/name`, {
-        method: "PATCH",
-        body: JSON.stringify({ name: name.trim() }),
-      }),
-      "Model name updated"
-    );
-  }
-
-  async function changeMlMode(mode) {
-    setMlMode(mode);
-    await runAction(
-      () => api("/settings", { method: "POST", body: JSON.stringify({ ml_mode: mode }) }),
-      mode === "active"
-        ? "Predictions now use the activated model version (no retraining)"
-        : "Predictions now retrain a fresh model on every request"
-    );
-  }
-
-  async function refreshPair() {
-    try {
-      const r = await withNotice(
-        setNotice,
-        setActionError,
-        () => api("/data/refresh", { method: "POST", body: JSON.stringify({ symbol }) }),
-        `${symbol} refreshed`
-      );
-      setNotice(r.message || `${symbol} refreshed`);
-    } catch {
-      /* banner */
-    }
-  }
-
-  async function refreshAll() {
-    if (!confirm("Refresh ALL pairs in background?")) return;
-    try {
-      await withNotice(
-        setNotice,
-        setActionError,
-        () => api("/data/refresh", { method: "POST", body: JSON.stringify({ all: true }) }),
-        "Refresh started"
-      );
-      setRefreshRunning(true);
-    } catch {
-      /* banner */
-    }
-  }
-
-  async function delModel(name) {
-    if (!confirm(`Delete ${name}?`)) return;
-    await runAction(() => api(`/models/${encodeURIComponent(name)}`, { method: "DELETE" }), `${name} deleted`);
-  }
-
-  async function runBacktest() {
-    setActionError("");
-    try {
-      const r = await api("/backtest", { method: "POST", body: JSON.stringify({ symbol, fetch: false }) });
-      setBacktest(r);
-      setNotice(r.saved_to_report ? `Backtest saved — see Dashboard` : `Backtest complete for ${symbol}`);
+      await fn();
     } catch (e) {
-      setActionError(e.message);
+      setActionError(e.message || "Request failed");
+    } finally {
+      setBusy("");
     }
   }
+
+  const retrain = (all) => run("retrain", async () => {
+    const res = await startRetrain("/models/retrain", all ? {} : { symbol });
+    setNotice(`Retrain #${res.run_id} started for ${all ? "all pairs" : symbol} — this page updates when it finishes.`);
+  });
+
+  const refreshPair = () => run("refresh", async () => {
+    const r = await api("/data/refresh", { method: "POST", body: JSON.stringify({ symbol }) });
+    setNotice(r.message || `${symbol} refreshed`);
+  });
+
+  const refreshAll = () => {
+    if (!confirm("Download fresh candles for ALL pairs in the background? This uses your data-provider quota.")) return;
+    run("refresh-all", async () => {
+      await api("/data/refresh", { method: "POST", body: JSON.stringify({ all: true }) });
+      setRefreshRunning(true);
+      setNotice("Refresh of all pairs started");
+    });
+  };
+
+  const runBacktest = () => run("backtest", async () => {
+    setBacktest(null);
+    const r = await api("/backtest", { method: "POST", body: JSON.stringify({ symbol, fetch: false }) });
+    setBacktest(r);
+    if (r.error) setWarning(r.error);
+    else setNotice(`Rule backtest for ${symbol} saved — see Dashboard → Performance.`);
+  });
+
+  const activate = (row) => {
+    if (!confirm(`Make ${row.name} the champion for ${row.symbol} ${row.interval} ${row.trading_style}? The current champion is retired (you can switch back).`)) return;
+    run("activate", async () => {
+      await api(`/ml/model-versions/${row.id}/activate`, { method: "POST" });
+      setNotice(`${row.name} is now the champion for ${row.symbol} ${row.interval} ${row.trading_style}`);
+      await reload();
+    });
+  };
+
+  const rename = (row) => {
+    const name = window.prompt("Model display name (1–64 characters)", row.name || "");
+    if (!name?.trim()) return;
+    run("rename", async () => {
+      await api(`/models/versions/${row.id}/name`, { method: "PATCH", body: JSON.stringify({ name: name.trim() }) });
+      setNotice("Model name updated");
+      await reload();
+    });
+  };
+
+  const loadLegacy = () => run("legacy", async () => {
+    const d = await api("/models");
+    setLegacy((d.models || []).filter((m) => m.source === "legacy"));
+    setShowLegacy(true);
+  });
+
+  const deleteLegacy = (file) => {
+    if (!confirm(`Delete ${file}? This removes the file from the server.`)) return;
+    run("delete", async () => {
+      await api(`/models/${encodeURIComponent(file)}`, { method: "DELETE" });
+      setLegacy((items) => items.filter((m) => m.file !== file));
+      setNotice(`${file} deleted`);
+    });
+  };
+
+  const btn = "rounded border border-[#30363d] px-3 py-1 text-sm disabled:opacity-50";
 
   return (
-    <div>
-      <h1 className="mb-4 text-lg font-semibold">Models &amp; Data</h1>
-      <p className="mb-4 text-sm text-[#8b949e]">
-        New models are saved as <strong>candidates</strong> until you promote them. Use AI Reviews to retrain from real outcomes.
-      </p>
-      <PageAlerts error={error || actionError} notice={notice} onClearNotice={() => setNotice("")} />
-      <div className="mb-4 flex flex-wrap gap-2">
-        <input value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} className="w-28 rounded border border-[#30363d] bg-[#0d1117] px-2 py-1 text-sm" />
-        <button type="button" onClick={retrain} className="rounded bg-[#2f81f7] px-3 py-1 text-sm text-white">Fetch + retrain</button>
-        <button type="button" onClick={refreshPair} className="rounded border border-[#30363d] px-3 py-1 text-sm">Refresh CSV</button>
-        <button type="button" onClick={refreshAll} disabled={refreshRunning} className="rounded border border-[#30363d] px-3 py-1 text-sm disabled:opacity-50">
-          {refreshRunning ? "Refreshing all…" : "Refresh ALL"}
-        </button>
-        <button type="button" onClick={reload} disabled={loading} className="rounded border border-[#30363d] px-3 py-1 text-sm disabled:opacity-50">{loading ? "Loading…" : "Reload list"}</button>
-        <button type="button" onClick={runBacktest} className="rounded border border-[#30363d] px-3 py-1 text-sm">Backtest</button>
+    <div className="space-y-4">
+      <div>
+        <h1 className="text-lg font-semibold">Models &amp; data</h1>
+        <p className="text-sm text-[#8b949e]">
+          Predictions always combine the SMC/ICT rules with the <strong>champion meta-model</strong> of the
+          {" "}pair + timeframe + style when one exists. Retraining learns from approved training records
+          {" "}(real signal outcomes) and only promotes a new model that passes the walk-forward gate.
+        </p>
       </div>
+
+      <PageAlerts
+        error={error || actionError}
+        notice={notice}
+        warning={warning}
+        onClearNotice={() => setNotice("")}
+        onClearWarning={() => setWarning("")}
+      />
+
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#30363d] bg-[#161b22] p-3">
+        <input
+          value={symbol}
+          onChange={(e) => setSymbol(e.target.value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 6))}
+          aria-label="Pair"
+          className="w-28 rounded border border-[#30363d] bg-[#0d1117] px-2 py-1 text-sm"
+        />
+        <button type="button" onClick={() => retrain(false)} disabled={retraining || !!busy || symbol.length !== 6} className="rounded bg-[#2f81f7] px-3 py-1 text-sm text-white disabled:opacity-50">
+          {retraining ? "Retraining…" : `Retrain ${symbol || "pair"}`}
+        </button>
+        <button type="button" onClick={() => retrain(true)} disabled={retraining || !!busy} className={btn}>Retrain all pairs</button>
+        <span className="mx-1 h-5 w-px bg-[#30363d]" />
+        <button type="button" onClick={refreshPair} disabled={!!busy || symbol.length !== 6} className={btn}>
+          {busy === "refresh" ? "Refreshing…" : "Refresh candles"}
+        </button>
+        <button type="button" onClick={refreshAll} disabled={refreshRunning || !!busy} className={btn}>
+          {refreshRunning ? "Refreshing all…" : "Refresh all pairs"}
+        </button>
+        <button type="button" onClick={runBacktest} disabled={!!busy || symbol.length !== 6} className={btn}>
+          {busy === "backtest" ? "Backtesting…" : "Rule backtest"}
+        </button>
+        <button type="button" onClick={reload} disabled={loading} className={btn}>{loading ? "Loading…" : "Reload"}</button>
+      </div>
+
       {backtest && !backtest.error && (
-        <div className="mb-4 rounded-lg border border-[#30363d] bg-[#161b22] p-4 text-sm">
-          <h2 className="mb-2 font-medium">Backtest — {backtest.symbol}</h2>
+        <div className="rounded-lg border border-[#30363d] bg-[#161b22] p-4 text-sm">
+          <h2 className="mb-2 font-medium">Rule backtest — {backtest.symbol}</h2>
           <div className="grid gap-1 text-[#8b949e] sm:grid-cols-2 lg:grid-cols-4">
-            <span>Win rate: {((backtest.win_rate ?? 0) * 100).toFixed(1)}%</span>
             <span>Trades: {backtest.trades ?? 0}</span>
+            <span>Win rate: {((backtest.win_rate ?? 0) * 100).toFixed(1)}%</span>
             <span>Avg RR: {backtest.avg_rr ?? "—"}</span>
             <span>Max drawdown: {backtest.max_drawdown_pct ?? "—"}%</span>
           </div>
+          {!backtest.trades && (
+            <p className="mt-2 text-xs text-[#8b949e]">No setup met the rules in the tested candles — try another pair or refresh candles first.</p>
+          )}
         </div>
       )}
-      {backtest?.error && <p className="mb-4 text-sm text-[#f85149]">{backtest.error}</p>}
-      <div className="mb-4 rounded-lg border border-[#30363d] bg-[#161b22] p-4">
-        <h2 className="mb-2 text-sm font-semibold">Prediction model mode</h2>
-        <label className="mr-4 text-sm">
-          <input type="radio" name="mlmode" checked={mlMode === "fresh"} onChange={() => changeMlMode("fresh")} className="mr-1" />
-          Retrain fresh on every request (self-training)
-        </label>
-        <label className="text-sm">
-          <input type="radio" name="mlmode" checked={mlMode === "active"} onChange={() => changeMlMode("active")} className="mr-1" />
-          Use the <strong>activated version</strong> below (no retraining)
-        </label>
-      </div>
-      {versions.length > 0 && (
-        <>
-          <h2 className="mb-2 text-sm font-semibold text-[#8b949e]">Version history — activate any saved model</h2>
-          <div className="mb-4 max-h-80 overflow-auto rounded-lg border border-[#30363d]">
-            <table className="w-full text-sm">
-              <thead className="sticky top-0 bg-[#161b22] text-left text-[#8b949e]">
-                <tr><th className="p-2">Name</th><th>Market</th><th>Trained</th><th>Val acc</th><th>Samples</th><th>Status</th><th></th></tr>
-              </thead>
-              <tbody>
-                {versions.map((v) => (
-                  <tr key={v.id} className="border-t border-[#30363d]">
-                    <td className="p-2"><button type="button" onClick={() => renameVersion(v)} className="text-[#58a6ff] hover:underline">{v.name || `Model ${v.id}`}</button></td>
-                    <td>{v.symbol} <span className="text-xs text-[#8b949e]">{v.interval}</span></td>
-                    <td className="text-xs text-[#8b949e]">{v.trained_at ? new Date(v.trained_at).toLocaleString() : "-"}</td>
-                    <td>{v.val_accuracy != null ? `${(v.val_accuracy * 100).toFixed(1)}%` : "-"}</td>
-                    <td>{v.samples ?? "-"}</td>
-                    <td>
-                      {v.is_active
-                        ? <span className="rounded bg-[#1a3a24] px-2 py-0.5 text-xs text-[#3fb950]">ACTIVE</span>
-                        : v.file_exists
-                          ? <span className="text-xs text-[#8b949e]">saved</span>
-                          : <span className="text-xs text-[#d29922]" title="Trained before per-version files existed — weights not recoverable">no file</span>}
-                    </td>
-                    <td>
-                      {!v.is_active && v.file_exists && (
-                        <button type="button" onClick={() => activateVersion(v.id)} className="rounded bg-[#238636] px-2 py-0.5 text-xs text-white">Activate</button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </>
-      )}
-      {candidates.length > 0 && (
-        <>
-          <h2 className="mb-2 text-sm font-semibold text-[#8b949e]">Candidates (promote to production)</h2>
-          <div className="mb-4 overflow-x-auto rounded-lg border border-[#30363d]">
+
+      <TrainingReadiness refreshKey={readinessKey} compact />
+
+      <section>
+        <h2 className="mb-2 text-sm font-semibold text-[#8b949e]">Meta-model registry</h2>
+        <div className="max-h-96 overflow-auto rounded-lg border border-[#30363d]">
+          <table className="w-full text-sm">
+            <thead className="sticky top-0 bg-[#161b22] text-left text-[#8b949e]">
+              <tr>
+                <th className="p-2">Name</th><th>Market</th><th>Created</th><th>Samples</th>
+                <th>Precision</th><th>F1</th><th>Win rate</th><th>Status</th><th />
+              </tr>
+            </thead>
+            <tbody>
+              {versions.map((v) => (
+                <tr key={v.id} className="border-t border-[#30363d]">
+                  <td className="p-2">
+                    <button type="button" onClick={() => rename(v)} title="Rename" className="text-[#58a6ff] hover:underline">{v.name}</button>
+                  </td>
+                  <td>{v.symbol} <span className="text-xs text-[#8b949e]">{v.interval} · {v.trading_style}</span></td>
+                  <td className="text-xs text-[#8b949e]">{v.created_at ? new Date(`${v.created_at}Z`).toLocaleString() : "—"}</td>
+                  <td>{v.samples ?? "—"}</td>
+                  <td>{metric(v.precision)}</td>
+                  <td>{metric(v.f1)}</td>
+                  <td>{v.win_rate != null ? `${(v.win_rate * 100).toFixed(1)}%` : "—"}</td>
+                  <td><StatusBadge row={v} /></td>
+                  <td>
+                    {!v.is_champion && (
+                      <button type="button" disabled={!!busy} onClick={() => activate(v)} className="rounded bg-[#238636] px-2 py-0.5 text-xs text-white disabled:opacity-50">
+                        Make champion
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+              {!versions.length && !loading && (
+                <tr>
+                  <td colSpan={9} className="p-3 text-sm text-[#8b949e]">
+                    No meta-models yet. Predictions run on the rules alone (confidence capped) until a retrain has
+                    {" "}enough approved records — see the readiness panel above.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section>
+        <button type="button" onClick={showLegacy ? () => setShowLegacy(false) : loadLegacy} className="text-xs text-[#58a6ff] hover:underline">
+          {showLegacy ? "Hide legacy model files" : busy === "legacy" ? "Loading legacy files…" : "Show legacy model files (not used by predictions)"}
+        </button>
+        {showLegacy && (
+          <div className="mt-2 overflow-x-auto rounded-lg border border-[#30363d]">
             <table className="w-full text-sm">
               <thead className="text-left text-[#8b949e]">
-                <tr><th className="p-2">ID</th><th>Symbol</th><th>Val acc</th><th>Samples</th><th></th></tr>
+                <tr><th className="p-2">File</th><th>Pair</th><th>Size</th><th>Modified</th><th>Val acc</th><th /></tr>
               </thead>
               <tbody>
-                {candidates.map((m) => (
-                  <tr key={m.id} className="border-t border-[#30363d]">
-                    <td className="p-2">{m.id}</td>
-                    <td>{m.symbol}</td>
-                    <td>{m.val_accuracy != null ? `${(m.val_accuracy * 100).toFixed(1)}%` : "-"}</td>
-                    <td>{m.samples ?? "-"}</td>
-                    <td>
-                      <button type="button" onClick={() => promote(m.id)} className="rounded bg-[#238636] px-2 py-0.5 text-xs text-white">Promote</button>
-                    </td>
+                {legacy.map((m) => (
+                  <tr key={m.file} className="border-t border-[#30363d]">
+                    <td className="p-2">{m.file}</td>
+                    <td>{m.symbol ?? "—"}</td>
+                    <td>{m.size_kb != null ? `${(m.size_kb / 1024).toFixed(1)} MB` : "—"}</td>
+                    <td className="text-xs text-[#8b949e]">{m.modified ? new Date(m.modified).toLocaleString() : "—"}</td>
+                    <td>{m.metrics?.val_accuracy != null ? `${(m.metrics.val_accuracy * 100).toFixed(1)}%` : "—"}</td>
+                    <td><button type="button" onClick={() => deleteLegacy(m.file)} className="text-xs text-[#f85149]">Delete</button></td>
                   </tr>
                 ))}
+                {!legacy.length && <tr><td colSpan={6} className="p-3 text-[#8b949e]">No legacy model files on this server.</td></tr>}
               </tbody>
             </table>
           </div>
-        </>
-      )}
-      <div className="overflow-x-auto rounded-lg border border-[#30363d]">
-        <table className="w-full text-sm">
-          <thead className="text-left text-[#8b949e]">
-            <tr><th className="p-2">File</th><th>Symbol</th><th>Source</th><th>Active</th><th>Samples</th><th>Val acc</th><th></th></tr>
-          </thead>
-          <tbody>
-            {models.map((m) => (
-              <tr key={`${m.file}-${m.id || "disk"}`} className="border-t border-[#30363d]">
-                <td className="p-2">{m.file}</td>
-                <td>{m.symbol ?? "-"}</td>
-                <td>{m.source ?? "disk"}</td>
-                <td>{m.active ? "yes" : "-"}</td>
-                <td>{m.metrics?.samples ?? "-"}</td>
-                <td>{m.metrics?.val_accuracy != null ? `${(m.metrics.val_accuracy * 100).toFixed(1)}%` : "-"}</td>
-                <td>{m.file?.endsWith(".joblib") && <button type="button" onClick={() => delModel(m.file)} className="text-xs text-[#f85149]">Delete</button>}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+        )}
+      </section>
     </div>
   );
 }

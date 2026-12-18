@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api/client.js";
 import PageAlerts from "../components/PageAlerts.jsx";
+import TrainingReadiness from "../components/TrainingReadiness.jsx";
 import {
   formatFeedbackLabel,
   formatMarketDirection,
@@ -8,8 +9,8 @@ import {
 } from "../utils/formatters.js";
 
 const STATUSES = [
-  ["CONFLICTS", "Needs your review (conflicts)"],
-  ["APPROVED", "In training ground (auto-approved)"],
+  ["CONFLICTS", "Needs your review (conflicts / flagged)"],
+  ["APPROVED", "Approved"],
   ["", "All statuses"],
   ["NEEDS_MORE_DATA", "Needs more data"],
   ["REJECTED", "Rejected"],
@@ -30,8 +31,10 @@ export default function TrainingRecordsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [rechecking, setRechecking] = useState(false);
+  const [readinessKey, setReadinessKey] = useState(0);
 
-  const loadRecords = useCallback(async (status = filter, refresh = false) => {
+  const loadRecords = useCallback(async (status = filter) => {
     setLoading(true);
     setError("");
     try {
@@ -43,7 +46,6 @@ export default function TrainingRecordsPage() {
       } else if (status) {
         params.set("status", status);
       }
-      if (refresh) params.set("refresh", "1");
       const q = params.toString() ? `?${params}` : "";
       const data = await api(`/training-records${q}`);
       setRecords(data.records || []);
@@ -55,13 +57,28 @@ export default function TrainingRecordsPage() {
   }, [filter]);
 
   useEffect(() => {
-    loadRecords(filter, true);
+    loadRecords(filter);
   }, [filter, loadRecords]);
+
+  async function recheckAll() {
+    setError("");
+    setRechecking(true);
+    try {
+      const res = await api("/training-records/refresh", { method: "POST", body: JSON.stringify({ limit: 1000 }) });
+      setNotice(res.message || "Records re-checked");
+      setReadinessKey((k) => k + 1);
+      await loadRecords(filter);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setRechecking(false);
+    }
+  }
 
   const stats = useMemo(() => {
     const ready = records.filter((r) => r.training_ready).length;
     const conflicts = records.filter((r) => r.needs_manual_review).length;
-    const approved = records.filter((r) => r.admin_status === "APPROVED").length;
+    const approved = records.filter((r) => r.training_eligible).length;
     return { ready, conflicts, approved };
   }, [records]);
 
@@ -73,10 +90,15 @@ export default function TrainingRecordsPage() {
         body: JSON.stringify({
           admin_status,
           admin_notes: notes[id] || undefined,
-          label_quality_score: admin_status === "APPROVED" ? 0.8 : 0.3,
+          label_quality_score: admin_status === "APPROVED" ? 0.8 : admin_status === "REJECTED" ? 0.3 : undefined,
         }),
       });
-      setNotice(`Record ${id} → ${admin_status}`);
+      setNotice(
+        admin_status === "APPROVED" ? `Record ${id} approved — it now counts for training`
+          : admin_status === "REJECTED" ? `Record ${id} rejected — it will not be used for training`
+            : `Record ${id} handed back to the automatic checks`,
+      );
+      setReadinessKey((k) => k + 1);
       await loadRecords(filter);
     } catch (e) {
       setError(e.message);
@@ -90,7 +112,8 @@ export default function TrainingRecordsPage() {
         method: "PATCH",
         body: JSON.stringify(changes),
       });
-      setNotice(`Record ${id} governance updated`);
+      setNotice(`Record ${id} updated — your choice is kept by the automatic re-checks`);
+      setReadinessKey((k) => k + 1);
       await loadRecords(filter);
     } catch (e) {
       setError(e.message);
@@ -120,10 +143,13 @@ export default function TrainingRecordsPage() {
     <div>
       <h1 className="mb-2 text-lg font-semibold">Training records</h1>
       <p className="mb-4 max-w-3xl text-sm text-[#8b949e]">
-        Matching user feedback and market data is automatic. Clean records go straight to the training ground —
-        you only need to approve or reject when there is a <strong className="text-[#e6edf3]">conflict</strong>.
+        Each closed signal becomes a record. The market replay, the SL/TP outcome and user feedback are cross-checked
+        automatically. A record counts for training once it is approved: automatically when "auto-approve clean records"
+        {" "}is on in Thresholds → training, otherwise by you (one by one, or all clean ones with one click). Your decisions
+        {" "}are kept, and a record you approve counts even with a lower automatic score.
       </p>
       <PageAlerts error={error} notice={notice} onClearNotice={() => setNotice("")} />
+      <div className="mb-4"><TrainingReadiness refreshKey={readinessKey} compact onChanged={() => loadRecords(filter)} /></div>
 
       <div className="mb-4 grid gap-3 sm:grid-cols-3">
         <div className="rounded-lg border border-[#30363d] bg-[#161b22] p-3">
@@ -136,7 +162,7 @@ export default function TrainingRecordsPage() {
         </div>
         <div className="rounded-lg border border-[#30363d] bg-[#161b22] p-3">
           <div className="text-xl font-bold">{stats.approved}</div>
-          <div className="text-xs text-[#8b949e]">Auto-approved for training</div>
+          <div className="text-xs text-[#8b949e]">Counting for training (in view)</div>
         </div>
       </div>
 
@@ -152,11 +178,12 @@ export default function TrainingRecordsPage() {
         </select>
         <button
           type="button"
-          onClick={() => loadRecords(filter, true)}
-          disabled={loading}
+          onClick={recheckAll}
+          disabled={rechecking || loading}
+          title="Re-run the market/outcome/feedback cross-check on every record"
           className="rounded border border-[#30363d] px-3 py-2 text-sm hover:bg-[#21262d] disabled:opacity-50"
         >
-          {loading ? "Refreshing…" : "Refresh cross-check"}
+          {rechecking ? "Re-checking…" : "Re-check all records"}
         </button>
         <button
           type="button"
@@ -186,6 +213,12 @@ export default function TrainingRecordsPage() {
                 )}
                 {r.needs_manual_review && (
                   <span className="rounded bg-[#3d1d20] px-2 py-0.5 text-xs text-[#f85149]">needs review</span>
+                )}
+                {r.training_eligible && (
+                  <span className="rounded bg-[#1a3d2a] px-2 py-0.5 text-xs text-[#3fb950]">counts for training</span>
+                )}
+                {r.admin_locked && (
+                  <span className="rounded bg-[#21262d] px-2 py-0.5 text-xs text-[#58a6ff]">your decision</span>
                 )}
                 <span className="rounded bg-[#21262d] px-2 py-0.5 text-xs">{r.admin_status}</span>
               </div>
@@ -252,10 +285,12 @@ export default function TrainingRecordsPage() {
               </div>
             )}
 
-            {r.needs_manual_review && (
+            {!r.training_eligible && r.admin_status !== "REJECTED" && (
               <>
-                <p className="mt-2 text-xs text-[#f85149]">
-                  User feedback disagrees with market — choose whether to trust the user or the market label.
+                <p className={`mt-2 text-xs ${r.needs_manual_review ? "text-[#f85149]" : "text-[#8b949e]"}`}>
+                  {r.needs_manual_review
+                    ? "User feedback disagrees with the market, or the record is flagged — decide whether to train on it."
+                    : `Not used for training yet${r.validation_reasons?.length ? `: ${r.validation_reasons.join("; ")}` : ""}. Approve it if the outcome is right.`}
                 </p>
                 <textarea
                   value={notes[r.id] ?? ""}
@@ -275,17 +310,23 @@ export default function TrainingRecordsPage() {
               </>
             )}
 
-            {r.admin_status === "APPROVED" && !r.needs_manual_review && (
+            {r.training_eligible && (
               <p className="mt-2 text-xs text-[#3fb950]">
-                Sent to training ground automatically — no action needed.
+                Counts for training{r.admin_locked ? " (approved by you)" : " — verified automatically, no action needed"}.
               </p>
+            )}
+
+            {r.admin_locked && (
+              <button type="button" onClick={() => review(r.id, "PENDING_REVIEW")} className="mt-2 text-xs text-[#58a6ff] hover:underline">
+                Undo my decision (back to automatic checks)
+              </button>
             )}
           </div>
         ))}
         {!records.length && (
           <p className="text-[#8b949e]">
             {filter === "CONFLICTS"
-              ? "No conflicts waiting — clean records are auto-approved."
+              ? "Nothing waiting for you — no conflicts or flagged records."
               : "No records in this filter."}
           </p>
         )}

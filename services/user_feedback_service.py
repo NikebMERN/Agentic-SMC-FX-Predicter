@@ -29,7 +29,10 @@ def submit_feedback(
     account_type: str | None = None,
     execution_delay_ms: int | None = None,
     manual_notes: str | None = None,
+    entry: dict | None = None,
 ) -> tuple[bool, str, UserFeedback | None]:
+    """entry: optional "I entered" details for the paper wallet (balance, levels ai/own,
+    lot_size, entry, stop_loss, take_profit); validated before anything is saved."""
     fb = (feedback or "").strip().upper()
     if fb not in ALLOWED_FEEDBACK:
         return False, f"feedback must be one of: {', '.join(sorted(ALLOWED_FEEDBACK))}", None
@@ -40,6 +43,14 @@ def submit_feedback(
         return False, "kind must be 'trade_entry' or 'outcome'", None
     if kind == "trade_entry" and fb not in TRADE_ENTRY_VALUES:
         return False, f"trade entry must be one of: {', '.join(sorted(TRADE_ENTRY_VALUES))}", None
+    if entry is not None and not isinstance(entry, dict):
+        return False, "entry must be an object", None
+    if kind == "trade_entry" and fb == "ENTERED" and entry:
+        from services.paper_wallet import EntryError, validate_entry
+        try:
+            validate_entry(user_id, prediction_id, entry)
+        except EntryError as exc:
+            return False, str(exc), None
     if kind == "outcome" and fb not in OUTCOME_VALUES:
         return False, f"outcome must be one of: {', '.join(sorted(OUTCOME_VALUES))}", None
 
@@ -145,7 +156,7 @@ def submit_feedback(
         try:
             from services import paper_wallet
             if kind == "trade_entry" and fb == "ENTERED":
-                _, wallet_msg = paper_wallet.open_position(user_id, prediction_id)
+                _, wallet_msg = paper_wallet.open_position(user_id, prediction_id, entry)
                 msg = f"{msg}. {wallet_msg}"
             elif kind == "trade_entry" and fb == "DID_NOT_TAKE":
                 paper_wallet.apply_user_report(user_id, prediction_id, "DID_NOT_TAKE")

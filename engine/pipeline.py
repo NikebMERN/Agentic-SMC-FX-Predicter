@@ -322,7 +322,22 @@ def _predict_locked(
     ml_probability = None
     model_version_id = None
     has_active_model = False
-    if ml_mode == "active":
+    # The user's model choice (Settings): rules only, a pinned past model, or the latest.
+    from services.ml_service import model_choice_for
+    model_choice, pinned_version = model_choice_for(
+        account.get("user_id"), symbol, interval, style,
+    )
+    if model_choice == "rules" and ml_mode in ("active", "fresh"):
+        ml_mode = "rules"
+        progress("ml_gate", "Your settings: rule engine only (no AI model)")
+    if ml_mode == "active" and pinned_version:
+        from services.ml_service import predict_with_version
+        ml_probability, model_version_id = predict_with_version(
+            pinned_version, meta_features, symbol, interval, style,
+        )
+        if model_version_id is None:
+            progress("ml_gate", f"Your chosen model #{pinned_version} is unavailable; using the latest model")
+    if ml_mode == "active" and model_version_id is None:
         from services.ml_service import predict_meta_quality
         ml_probability, model_version_id = predict_meta_quality(
             meta_features, symbol, interval, style,
@@ -456,6 +471,7 @@ def _predict_locked(
         "meta_feature_snapshot": meta_snapshot,
         "ml": {
             "mode": ml_mode,
+            "model_choice": model_choice,
             "meta_ml_probability": ml_probability,
             "model_version_id": model_version_id,
             "has_active_model": has_active_model,

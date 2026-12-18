@@ -19,7 +19,8 @@ export default function OperationsPage() {
     return () => window.clearInterval(timer);
   }, [load]);
 
-  const local = capability?.mode === "local";
+  // local runner, gunicorn worker and Render API all restart the whole platform at once
+  const local = ["local", "worker", "render"].includes(capability?.mode);
   const target = local ? "all" : service;
 
   async function restart() {
@@ -33,19 +34,22 @@ export default function OperationsPage() {
         body: JSON.stringify({ service: target, confirmation: `RESTART ${target}` }),
       });
       setNotice(res.message || `Restart requested for ${target}`);
-      if (res.mode === "local") {
+      if (["local", "worker", "render"].includes(res.mode)) {
         // Wait for the server to go away and come back.
         const started = Date.now();
-        await new Promise((r) => setTimeout(r, 4000));
-        while (Date.now() - started < 90000) {
+        await new Promise((r) => setTimeout(r, res.mode === "render" ? 20000 : 4000));
+        let back = false;
+        while (Date.now() - started < (res.mode === "render" ? 240000 : 90000)) {
           try {
             await api("/system/restart");
             setNotice("Platform restarted and back online.");
+            back = true;
             break;
           } catch {
             await new Promise((r) => setTimeout(r, 2000));
           }
         }
+        if (!back) setError("The platform has not come back yet. Check the Render logs.");
       }
     } catch (e) {
       setError(e.message);
@@ -79,7 +83,7 @@ export default function OperationsPage() {
           </button>
           {capability && (
             <span className={`rounded px-2 py-0.5 text-xs ${capability.available ? "bg-[#238636]/20 text-[#3fb950]" : "bg-[#9e6a03]/20 text-[#d29922]"}`}>
-              {capability.available ? (local ? "Local runner" : "Webhook ready") : "Not set up"}
+              {capability.available ? ({ local: "Local runner", worker: "Ready", render: "Render API" }[capability.mode] || "Webhook ready") : "Not available"}
             </span>
           )}
         </div>

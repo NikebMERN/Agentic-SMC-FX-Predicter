@@ -104,12 +104,14 @@ def system_resources() -> dict:
 # Exit code the local supervisor in run.py treats as "start me again".
 RESTART_EXIT_CODE = 75
 _local_restart_handler = None
+_gunicorn_worker = False
 
 NOT_CONFIGURED = (
-    "Restart is not set up. SYSTEM_RESTART_WEBHOOK is not configured: on Render, copy the "
-    "service's Deploy Hook URL (Settings > Deploy Hook) into SYSTEM_RESTART_WEBHOOK. "
-    "On your own computer, start the platform with `python run.py start` (or `dev`) and "
-    "restart works without a webhook."
+    "Restart is not available in this process. In production it works automatically when "
+    "the app runs under gunicorn as one service (SINGLE_SERVICE=true, the Render setup). "
+    "Optionally set RENDER_API_KEY for a full container restart, or SYSTEM_RESTART_WEBHOOK "
+    "(e.g. a Render Deploy Hook URL) to redeploy instead. On your own computer, start the "
+    "platform with `python run.py start` (or `dev`)."
 )
 
 
@@ -119,10 +121,32 @@ def register_local_restart(handler) -> None:
     _local_restart_handler = handler
 
 
+def register_gunicorn_worker(enabled: bool = True) -> None:
+    """deploy/gunicorn.conf.py calls this in the single-service worker: restarting it
+    restarts everything (API, Telegram bot, monitors), and gunicorn starts a new one."""
+    global _gunicorn_worker
+    _gunicorn_worker = enabled
+
+
+def _render_target() -> tuple[str, str] | None:
+    key = os.getenv("RENDER_API_KEY", "").strip()
+    service_id = os.getenv("RENDER_SERVICE_ID", "").strip()  # set by Render itself
+    return (key, service_id) if key and service_id else None
+
+
 def restart_capability() -> dict:
     if os.getenv("SYSTEM_RESTART_WEBHOOK", "").strip():
         return {"available": True, "mode": "webhook",
-                "detail": "Sends the restart request to the deployment webhook."}
+                "detail": "Sends the restart request to the configured webhook (a Render Deploy Hook "
+                          "redeploys the service; the site is back in a few minutes)."}
+    if _render_target():
+        return {"available": True, "mode": "render",
+                "detail": "Restarts the Render service through the Render API (a fresh container). "
+                          "The site is back in about 1-2 minutes."}
+    if _gunicorn_worker:
+        return {"available": True, "mode": "worker",
+                "detail": "Restarts the app process: API, Telegram bot, monitors and scheduler. "
+                          "Gunicorn starts it again at once; the site is back in about 10-30 seconds."}
     if _local_restart_handler is not None:
         return {"available": True, "mode": "local",
                 "detail": "Local runner: restarts the whole platform (API, Telegram bot, monitors) "
@@ -130,27 +154,52 @@ def restart_capability() -> dict:
     return {"available": False, "mode": None, "detail": NOT_CONFIGURED}
 
 
+def _exit_worker() -> None:
+    import signal
+    os.kill(os.getpid(), signal.SIGTERM)  # graceful: gunicorn's master starts a new worker
+
+
 def request_restart(service: str, requested_by: int) -> dict:
+    import threading
+
     webhook = os.getenv("SYSTEM_RESTART_WEBHOOK", "").strip()
-    if not webhook:
-        if _local_restart_handler is not None:
-            import threading
-            # Let the HTTP response reach the browser before the process restarts.
-            threading.Timer(1.5, _local_restart_handler).start()
-            return {"ok": True, "status": 202, "mode": "local",
-                    "message": "Restarting the whole local platform; back in about 10-30 seconds."}
-        return {
-            "ok": False,
-            "status": 503,
-            "error": NOT_CONFIGURED,
-        }
-    response = requests.post(
-        webhook,
-        json={"service": service, "requested_by": requested_by, "source": "smartflow-admin"},
-        timeout=15,
-    )
-    return {
-        "ok": response.ok,
-        "status": 202 if response.ok else 502,
-        "provider_status": response.status_code,
-    }
+    if webhook:
+        try:
+            response = requests.post(
+                webhook,
+                json={"service": service, "requested_by": requested_by, "source": "smartflow-admin"},
+                timeout=15,
+            )
+        except requests.RequestException as exc:
+            return {"ok": False, "status": 502, "mode": "webhook", "error": f"Restart webhook unreachable: {type(exc).__name__}"}
+        if not response.ok:
+            return {"ok": False, "status": 502, "mode": "webhook", "provider_status": response.status_code,
+                    "error": f"Restart webhook answered HTTP {response.status_code}"}
+        return {"ok": True, "status": 202, "mode": "webhook", "provider_status": response.status_code,
+                "message": "Restart requested from the deployment webhook."}
+    target = _render_target()
+    if target:
+        key, service_id = target
+        try:
+            response = requests.post(
+                f"https://api.render.com/v1/services/{service_id}/restart",
+                headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+                timeout=15,
+            )
+        except requests.RequestException as exc:
+            return {"ok": False, "status": 502, "mode": "render", "error": f"Render API unreachable: {type(exc).__name__}"}
+        if not response.ok:
+            return {"ok": False, "status": 502, "mode": "render", "provider_status": response.status_code,
+                    "error": f"Render API refused the restart (HTTP {response.status_code}); check RENDER_API_KEY"}
+        return {"ok": True, "status": 202, "mode": "render",
+                "message": "Render is restarting the service; back in about 1-2 minutes."}
+    if _gunicorn_worker:
+        # Let the HTTP response reach the browser before the process exits.
+        threading.Timer(1.5, _exit_worker).start()
+        return {"ok": True, "status": 202, "mode": "worker",
+                "message": "Restarting the app process; back in about 10-30 seconds."}
+    if _local_restart_handler is not None:
+        threading.Timer(1.5, _local_restart_handler).start()
+        return {"ok": True, "status": 202, "mode": "local",
+                "message": "Restarting the whole local platform; back in about 10-30 seconds."}
+    return {"ok": False, "status": 503, "mode": None, "error": NOT_CONFIGURED}

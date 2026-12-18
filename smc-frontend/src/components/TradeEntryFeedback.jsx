@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api } from "../api/client.js";
 import { tradeEntryLabel } from "../utils/feedbackLabels.js";
+import EntryDetailsForm from "./EntryDetailsForm.jsx";
 
 const TIMING = {
   ok: { box: "border-green-700/60 bg-green-950/30 text-green-200", title: "Good time to enter" },
@@ -44,6 +45,7 @@ function IdealEntry({ ideal, note, livePrice }) {
 export default function TradeEntryFeedback({ review, busy, onSubmit, compact = false, bar = false }) {
   const [check, setCheck] = useState(null);
   const [checking, setChecking] = useState(false);
+  const [details, setDetails] = useState(false);
 
   if (!review?.can_record_trade_entry) {
     if (review?.user_trade_entry) {
@@ -62,7 +64,7 @@ export default function TradeEntryFeedback({ review, busy, onSubmit, compact = f
       const res = await api(`/my/reviews/${review.id}/entry-check`);
       if (res.level === "ok") {
         setCheck(res);
-        onSubmit(review.id, "ENTERED");
+        setDetails(true);
       } else {
         setCheck(res);
       }
@@ -85,7 +87,7 @@ export default function TradeEntryFeedback({ review, busy, onSubmit, compact = f
         <span className={`font-medium text-sky-200 ${small ? "text-xs" : "text-sm"}`}>Did you take this trade?</span>
         <button
           type="button"
-          disabled={busy || checking || check?.level === "warn" || check?.level === "late"}
+          disabled={busy || checking || details || check?.level === "warn" || check?.level === "late"}
           onClick={accept}
           className="rounded border border-green-600/70 bg-green-950/30 px-3 py-1.5 text-xs font-medium text-green-300 hover:bg-green-950/50 disabled:opacity-50"
         >
@@ -100,7 +102,15 @@ export default function TradeEntryFeedback({ review, busy, onSubmit, compact = f
           Reject — I did not take it
         </button>
       </div>
-      {t && (
+      {details && (
+        <EntryDetailsForm
+          reviewId={review.id}
+          busy={busy}
+          onConfirm={(entry) => { onSubmit(review.id, "ENTERED", entry); setDetails(false); setCheck(null); }}
+          onCancel={() => { setDetails(false); setCheck(null); }}
+        />
+      )}
+      {t && !(details && check?.level === "ok") && (
         <div className={`mt-2 rounded border p-2 text-xs ${t.box}`} role="alert">
           <p className="font-semibold">
             {check.level === "late" ? "⛔ " : check.level === "warn" ? "⚠ " : "✓ "}
@@ -116,7 +126,7 @@ export default function TradeEntryFeedback({ review, busy, onSubmit, compact = f
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => { onSubmit(review.id, "ENTERED"); setCheck(null); }}
+                onClick={() => { setDetails(true); setCheck(null); }}
                 className={`rounded px-3 py-1 font-medium text-white disabled:opacity-50 ${
                   check.level === "late" ? "bg-red-700 hover:bg-red-600" : "bg-amber-700 hover:bg-amber-600"
                 }`}

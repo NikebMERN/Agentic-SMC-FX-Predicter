@@ -3,10 +3,9 @@ from __future__ import annotations
 
 import json
 import os
-import time
-from datetime import datetime
+import threading
+from datetime import datetime, timedelta
 
-import pandas as pd
 
 from db.models import BacktestRun, TrainingRecord, TrainingRun
 from db.session import SessionLocal
@@ -28,26 +27,41 @@ from utils.logger import get_logger
 log = get_logger("services.nightly_retrain")
 
 LOCK_KEY = "smc:nightly_retrain"
+# ml.train_model.MIN_SAMPLES and the walk-forward test-window minimum
+from ml.train_model import MIN_SAMPLES as TRAIN_WINDOW_MIN_RECORDS  # noqa: E402
+TEST_WINDOW_MIN_RECORDS = 3
 LOCK_TTL = 3600
 
 
+# One retrain at a time in this process (the single-service deploy has no Redis);
+# with REDIS_URL set, the Redis lock also covers other processes.
+_PROCESS_LOCK = threading.Lock()
+
+
 def _redis_client():
+    url = os.getenv("REDIS_URL", "").strip()
+    if not url:
+        return None
     try:
         import redis
-        url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
         return redis.from_url(url, decode_responses=True)
     except Exception:
         return None
 
 
 def acquire_lock() -> bool:
+    if not _PROCESS_LOCK.acquire(blocking=False):
+        return False
     client = _redis_client()
     if not client:
-        return True  # no redis — single-process fallback
+        return True
     try:
-        return bool(client.set(LOCK_KEY, "1", nx=True, ex=LOCK_TTL))
+        if client.set(LOCK_KEY, "1", nx=True, ex=LOCK_TTL):
+            return True
+        _PROCESS_LOCK.release()  # another process is training
+        return False
     except Exception as exc:
-        log.warning("Redis lock unavailable: %s", exc)
+        log.warning("Redis lock unavailable, using the in-process lock only: %s", exc)
         return True
 
 
@@ -58,19 +72,53 @@ def release_lock():
             client.delete(LOCK_KEY)
         except Exception:
             pass
+    if _PROCESS_LOCK.locked():
+        try:
+            _PROCESS_LOCK.release()
+        except RuntimeError:
+            pass
+
+
+def _int_setting(key: str, default: int) -> int:
+    try:
+        return max(1, int(float(settings.get(key, str(default)) or default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def training_requirements() -> dict:
+    """What a retrain needs before it trains anything (admin-tunable settings)."""
+    from ml.promotion_gate import get_promotion_gate
+    from ml.walk_forward import walk_forward_params
+
+    train_days, test_days, _step, embargo_days = walk_forward_params()
+    gate = get_promotion_gate()
+    return {
+        # whole approved dataset
+        "min_total_records": _int_setting("ml_min_training_records", 100),
+        "min_markets": _int_setting("ml_min_training_markets", 2),
+        "min_styles": _int_setting("ml_min_training_styles", 1),
+        # one model = one pair + timeframe + trading style
+        "min_group_records": _int_setting("ml_min_group_records", TRAIN_WINDOW_MIN_RECORDS),
+        # walk-forward: one training window must hold this many, the test window after it 3+
+        "min_train_window_records": TRAIN_WINDOW_MIN_RECORDS,
+        "min_test_window_records": TEST_WINDOW_MIN_RECORDS,
+        "min_group_span_days": int(train_days + test_days + embargo_days + 0.999),
+        "walk_forward_train_days": train_days,
+        "walk_forward_test_days": test_days,
+        # auto-promotion to champion (gate)
+        "min_promotion_samples": int(gate.get("min_samples", 50)),
+        "min_validation_score": 0.75,
+    }
 
 
 def _load_training_records() -> list[dict]:
     db = SessionLocal()
     try:
+        from services.training_service import training_eligible_filters
         rows = (
             db.query(TrainingRecord)
-            .filter(
-                TrainingRecord.admin_status == "APPROVED",
-                TrainingRecord.dataset_tier.in_(("APPROVED", "GOLD")),
-                TrainingRecord.suspicious.is_(False),
-                TrainingRecord.validation_score >= 0.75,
-            )
+            .filter(*training_eligible_filters())
             .order_by(TrainingRecord.created_at.asc())
             .all()
         )
@@ -144,70 +192,290 @@ def _group_records(records: list[dict]) -> dict[tuple, list[dict]]:
     return groups
 
 
-def run_retrain(*, run_type: str = "NIGHTLY", pairs: list[str] | None = None) -> dict:
-    if not acquire_lock():
-        return {"status": "SKIPPED", "reason": "lock_held"}
+def _best_window(dates: list) -> tuple[int, int, bool]:
+    """Walk-forward windows over these dates: (most train records, test records, trainable)."""
+    from ml.walk_forward import generate_windows
+
+    if len(dates) < 2:
+        return len(dates), 0, False
+    ordered = sorted(dates)
+    best_train, best_test, ok = 0, 0, False
+    for win in generate_windows(ordered[0], ordered[-1]):
+        n_train = sum(1 for d in ordered if win.train_start <= d < win.train_end)
+        n_test = sum(1 for d in ordered if win.test_start <= d < win.test_end)
+        if n_train >= TRAIN_WINDOW_MIN_RECORDS and n_test >= TEST_WINDOW_MIN_RECORDS:
+            ok = True
+        if (n_train, n_test) > (best_train, best_test):
+            best_train, best_test = n_train, n_test
+    return best_train, best_test, ok
+
+
+def _group_progress(groups: dict[tuple, list[dict]], req: dict) -> list[dict]:
+    out = []
+    for (symbol, interval, style), recs in groups.items():
+        dates = [r["date"] for r in recs]
+        span = (max(dates) - min(dates)).total_seconds() / 86400 if dates else 0.0
+        best_train, best_test, window_ok = _best_window(dates)
+        out.append({
+            "symbol": symbol, "interval": interval, "trading_style": style,
+            "records": len(recs),
+            "span_days": round(span, 1),
+            "first": min(dates).isoformat() if dates else None,
+            "last": max(dates).isoformat() if dates else None,
+            "wins": sum(1 for r in recs if r["label"] == 1),
+            "best_train_window_records": best_train,
+            "best_test_window_records": best_test,
+            # exactly what walk-forward needs, so "ready" means a retrain will train it
+            "ready": len(recs) >= req["min_group_records"] and window_ok,
+            "promotable": len(recs) >= req["min_promotion_samples"],
+        })
+    out.sort(key=lambda g: (-g["records"], g["symbol"]))
+    return out
+
+
+def _dataset_blockers(records: list[dict], groups: list[dict], req: dict) -> list[str]:
+    markets = {r["symbol"] for r in records}
+    styles = {r["trading_style"] for r in records}
+    blockers = []
+    if len(records) < req["min_total_records"]:
+        blockers.append(f"{len(records)} of {req['min_total_records']} approved records")
+    if len(markets) < req["min_markets"]:
+        blockers.append(f"{len(markets)} of {req['min_markets']} markets")
+    if len(styles) < req["min_styles"]:
+        blockers.append(f"{len(styles)} of {req['min_styles']} trading styles")
+    if not any(g["ready"] for g in groups):
+        best = groups[0] if groups else None
+        if best:
+            blockers.append(
+                f"no pair/timeframe/style has {req['min_train_window_records']} records inside one "
+                f"{req['walk_forward_train_days']}-day training window plus {req['min_test_window_records']}+ "
+                f"in the {req['walk_forward_test_days']} days after it (best: {best['symbol']} {best['interval']} "
+                f"{best['trading_style']}: {best['records']} records over {best['span_days']} days, "
+                f"{best['best_train_window_records']} in its fullest training window)"
+            )
+        else:
+            blockers.append(
+                f"no pair/timeframe/style has {req['min_train_window_records']} records inside one "
+                f"{req['walk_forward_train_days']}-day training window yet"
+            )
+    return blockers
+
+
+def _training_policy() -> dict:
+    """The Thresholds -> training switches that decide whether records need an admin."""
+    try:
+        from services.threshold_service import resolve_thresholds_model
+        cfg = resolve_thresholds_model("EURUSD", "5min", "intraday").training
+        return {
+            "auto_approve_clean_records": bool(cfg.auto_approve_clean_records),
+            "admin_approval_required_for_training": bool(cfg.admin_approval_required_for_training),
+        }
+    except Exception:
+        return {"auto_approve_clean_records": False, "admin_approval_required_for_training": True}
+
+
+def training_readiness() -> dict:
+    """How far the approved dataset is from a retrain that can train a model."""
+    from sqlalchemy import func
+
+    req = training_requirements()
+    records = _load_training_records()
+    groups = _group_progress(_group_records(records), req)
+    blockers = _dataset_blockers(records, groups, req)
 
     db = SessionLocal()
-    run = TrainingRun(run_type=run_type, status="RUNNING", started_at=datetime.utcnow())
-    db.add(run)
-    db.commit()
-    db.refresh(run)
-    run_id = run.id
-    db.close()
+    try:
+        total = db.query(func.count(TrainingRecord.id)).scalar() or 0
+        by_status = dict(
+            db.query(TrainingRecord.admin_status, func.count(TrainingRecord.id))
+            .group_by(TrainingRecord.admin_status).all()
+        )
+        by_tier = dict(
+            db.query(TrainingRecord.dataset_tier, func.count(TrainingRecord.id))
+            .group_by(TrainingRecord.dataset_tier).all()
+        )
+        suspicious = db.query(func.count(TrainingRecord.id)).filter(TrainingRecord.suspicious.is_(True)).scalar() or 0
+        approvable = db.query(func.count(TrainingRecord.id)).filter(
+            TrainingRecord.admin_status.in_(("PENDING_REVIEW", "NEEDS_MORE_DATA")),
+            TrainingRecord.dataset_tier.in_(("APPROVED", "GOLD")),
+            TrainingRecord.suspicious.is_(False),
+            TrainingRecord.conflict.is_(False),
+            TrainingRecord.admin_locked.is_(False),
+            TrainingRecord.validation_score >= req["min_validation_score"],
+        ).scalar() or 0
+        low_score = db.query(func.count(TrainingRecord.id)).filter(
+            TrainingRecord.admin_locked.is_(False),
+            (TrainingRecord.validation_score < req["min_validation_score"]) | TrainingRecord.validation_score.is_(None),
+        ).scalar() or 0
+    finally:
+        db.close()
 
+    return {
+        "requirements": req,
+        "eligible_records": len(records),
+        "markets": sorted({r["symbol"] for r in records}),
+        "trading_styles": sorted({r["trading_style"] for r in records}),
+        "groups": groups,
+        "groups_ready": sum(1 for g in groups if g["ready"]),
+        "can_train": not blockers,
+        "blockers": blockers,
+        "funnel": {
+            "total_records": total,
+            "by_admin_status": by_status,
+            "by_dataset_tier": by_tier,
+            "suspicious": suspicious,
+            "below_validation_score": low_score,
+            "clean_awaiting_approval": approvable,
+        },
+        "policy": _training_policy(),
+        "running": _PROCESS_LOCK.locked(),
+    }
+
+
+def _create_run(run_type: str) -> int:
+    db = SessionLocal()
+    try:
+        run = TrainingRun(run_type=run_type, status="RUNNING", started_at=datetime.utcnow())
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        return run.id
+    finally:
+        db.close()
+
+
+def expire_stale_runs() -> int:
+    """A RUNNING row from a process that restarted mid-run would stay RUNNING forever."""
+    cutoff = datetime.utcnow() - timedelta(seconds=LOCK_TTL * 2)
+    db = SessionLocal()
+    try:
+        rows = db.query(TrainingRun).filter(
+            TrainingRun.status == "RUNNING", TrainingRun.started_at < cutoff,
+        ).all()
+        for row in rows:
+            row.status = "FAILED"
+            row.completed_at = datetime.utcnow()
+            row.error_message = "Interrupted (the server restarted during the run)"
+        db.commit()
+        return len(rows)
+    except Exception:
+        db.rollback()
+        return 0
+    finally:
+        db.close()
+
+
+def run_retrain(*, run_type: str = "NIGHTLY", pairs: list[str] | None = None) -> dict:
+    """Run a retrain now, in this thread (scheduler, drift monitor)."""
+    if not acquire_lock():
+        return {"status": "SKIPPED", "reason": "Another retrain is already running"}
+    try:
+        run_id = _create_run(run_type)
+        return _execute_run(run_id, run_type=run_type, pairs=pairs)
+    finally:
+        release_lock()
+
+
+def start_retrain(
+    *,
+    run_type: str = "MANUAL",
+    pairs: list[str] | None = None,
+    on_complete=None,
+) -> dict:
+    """Start a retrain in a background thread and return at once (admin buttons).
+
+    A retrain can take minutes; running it inside the request would hit the
+    gunicorn timeout. Poll list_training_runs()/get_training_run(run_id).
+    on_complete(result) runs in the worker thread after the run.
+    """
+    expire_stale_runs()
+    if not acquire_lock():
+        return {"status": "BUSY", "reason": "Another retrain is already running"}
+    try:
+        run_id = _create_run(run_type)
+    except Exception:
+        release_lock()
+        raise
+
+    def worker():
+        result = {"run_id": run_id, "status": "FAILED"}
+        try:
+            result = _execute_run(run_id, run_type=run_type, pairs=pairs)
+        except Exception as exc:  # _execute_run already records failures
+            log.exception("Background retrain %s crashed", run_id)
+            result = {"run_id": run_id, "status": "FAILED", "error": str(exc)}
+        finally:
+            release_lock()
+        if on_complete:
+            try:
+                on_complete(result)
+            except Exception:
+                log.exception("Retrain completion callback failed for run %s", run_id)
+
+    threading.Thread(target=worker, daemon=True, name=f"retrain-{run_id}").start()
+    return {"run_id": run_id, "status": "RUNNING"}
+
+
+def _execute_run(run_id: int, *, run_type: str, pairs: list[str] | None) -> dict:
     models_created = 0
     models_promoted = 0
     pairs_processed = 0
     errors: list[str] = []
+    notes: list[str] = []
 
     try:
+        req = training_requirements()
         records = _load_training_records()
-        markets = {record["symbol"] for record in records}
-        strategies = {record["trading_style"] for record in records}
-        if len(records) < 100 or len(markets) < 2 or len(strategies) < 2:
+        groups = _group_records(records)
+        progress = _group_progress(groups, req)
+        blockers = _dataset_blockers(records, progress, req)
+        if blockers:
+            reason = "Not enough training data: " + "; ".join(blockers)
+            _finalize_run(run_id, "SKIPPED", 0, 0, 0, [reason])
+            return {"run_id": run_id, "status": "SKIPPED", "reason": reason, "blockers": blockers}
+        from services.dataset_service import create_dataset_version
+        dataset_version = create_dataset_version("APPROVED")
+        target_pairs = {p.upper() for p in (pairs or list(settings.get_supported_pairs() or SUPPORTED_PAIRS))}
+
+        ready_keys = [
+            (g["symbol"].upper(), g["interval"], g["trading_style"])
+            for g in progress if g["ready"] and g["symbol"].upper() in target_pairs
+        ]
+        if not ready_keys:
             reason = (
-                f"training diversity insufficient: samples={len(records)}, "
-                f"markets={len(markets)}, strategies={len(strategies)}"
+                "None of the selected pairs has a pair/timeframe/style with enough records for "
+                f"walk-forward ({req['min_train_window_records']} in one {req['walk_forward_train_days']}-day "
+                f"training window, {req['min_test_window_records']}+ after it)"
             )
             _finalize_run(run_id, "SKIPPED", 0, 0, 0, [reason])
             return {"run_id": run_id, "status": "SKIPPED", "reason": reason}
-        from services.dataset_service import create_dataset_version
-        dataset_version = create_dataset_version("APPROVED")
-        groups = _group_records(records)
-        target_pairs = pairs or list(settings.get_supported_pairs() or SUPPORTED_PAIRS)
 
-        try:
-            from config.trade_profile import get_profile
-            entry_tf = get_profile("intraday").primary_entry_tf()
-        except Exception:
-            entry_tf = "5min"
-        intervals = ("60min", "30min", "15min", "5min")
-        if entry_tf not in intervals:
-            intervals = intervals + (entry_tf,)
-
-        for symbol in target_pairs:
-            for interval in intervals:
-                for style in ("intraday", "scalping", "swing"):
-                    key = (symbol.upper(), interval, style)
-                    group = groups.get(key, [])
-                    if len(group) < 30:
-                        continue
-
-                    pairs_processed += 1
-                    try:
-                        result = _train_pair_group(
-                            key, group,
-                            dataset_version_id=dataset_version.id,
-                            run_type=run_type,
+        for key in ready_keys:
+            group = groups.get(key) or groups.get((key[0].lower(), key[1], key[2])) or []
+            pairs_processed += 1
+            try:
+                result = _train_pair_group(
+                    key, group,
+                    dataset_version_id=dataset_version.id,
+                    run_type=run_type,
+                )
+                if result and result.get("model_type_errors"):
+                    notes.append(f"{'/'.join(key)}: " + "; ".join(result["model_type_errors"]))
+                if result and result.get("version_id"):
+                    models_created += 1
+                    if result.get("promoted"):
+                        models_promoted += 1
+                    else:
+                        notes.append(
+                            f"{'/'.join(key)}: candidate #{result['version_id']} not promoted ("
+                            + "; ".join((result.get("promotion") or {}).get("reasons") or ["gate failed"])
+                            + ")"
                         )
-                        if result:
-                            models_created += 1
-                            if result.get("promoted"):
-                                models_promoted += 1
-                    except Exception as exc:
-                        log.exception("Retrain failed for %s", key)
-                        errors.append(f"{key}: {exc}")
+                elif result and result.get("skipped"):
+                    notes.append(f"{'/'.join(key)}: {result['skipped']}")
+            except Exception as exc:
+                log.exception("Retrain failed for %s", key)
+                errors.append(f"{key}: {exc}")
 
         # Drift scan after training
         try:
@@ -217,7 +485,7 @@ def run_retrain(*, run_type: str = "NIGHTLY", pairs: list[str] | None = None) ->
             log.warning("Drift monitor pass failed: %s", exc)
 
         status = "COMPLETED" if not errors else "COMPLETED_WITH_ERRORS"
-        _finalize_run(run_id, status, pairs_processed, models_created, models_promoted, errors)
+        _finalize_run(run_id, status, pairs_processed, models_created, models_promoted, errors, notes)
         return {
             "run_id": run_id,
             "status": status,
@@ -225,13 +493,12 @@ def run_retrain(*, run_type: str = "NIGHTLY", pairs: list[str] | None = None) ->
             "models_created": models_created,
             "models_promoted": models_promoted,
             "errors": errors,
+            "notes": notes,
         }
     except Exception as exc:
-        log.exception("Nightly retrain failed")
-        _finalize_run(run_id, "FAILED", pairs_processed, models_created, models_promoted, [str(exc)])
+        log.exception("Retrain run %s failed", run_id)
+        _finalize_run(run_id, "FAILED", pairs_processed, models_created, models_promoted, [str(exc)], notes)
         return {"run_id": run_id, "status": "FAILED", "error": str(exc)}
-    finally:
-        release_lock()
 
 
 def _train_pair_group(
@@ -247,8 +514,16 @@ def _train_pair_group(
     # fold artifact only — never a second full-dataset refit after WF.
     best_type = "RANDOM_FOREST"
     best_wf: dict | None = None
+    type_errors: list[str] = []
     for model_type in available_model_types():
-        wf = run_walk_forward_backtest(group, model_type=model_type)
+        try:
+            wf = run_walk_forward_backtest(group, model_type=model_type)
+        except Exception as exc:
+            # One broken model type (e.g. an xgboost/scikit-learn version mismatch)
+            # must not throw away the other types' results for this group.
+            log.warning("Walk-forward with %s failed for %s: %s", model_type, key, exc)
+            type_errors.append(f"{model_type} unavailable: {str(exc)[:120]}")
+            continue
         if not wf.get("validated_artifact"):
             continue
         if best_wf is None or float(wf.get("f1") or 0) > float(best_wf.get("f1") or 0):
@@ -256,7 +531,10 @@ def _train_pair_group(
             best_type = model_type
 
     if not best_wf or not best_wf.get("validated_artifact"):
-        return None
+        reason = "walk-forward produced no validated model (too few records per window)"
+        if type_errors:
+            reason += "; " + "; ".join(type_errors)
+        return {"skipped": reason}
 
     best_result = best_wf["validated_artifact"]
     metrics = {
@@ -284,7 +562,7 @@ def _train_pair_group(
         feature_baseline=feature_baseline,
     )
     if not version:
-        return None
+        return {"skipped": "could not save the candidate model"}
 
     db = SessionLocal()
     try:
@@ -350,10 +628,11 @@ def _train_pair_group(
         retire_version(version.id, reason="; ".join(promo.get("reasons") or ["gate_failed"]))
 
     aggregate_pair_performance(symbol, interval, style, version.id if promoted else None)
-    return {"version_id": version.id, "promoted": promoted, "promotion": promo}
+    return {"version_id": version.id, "promoted": promoted, "promotion": promo,
+            "model_type_errors": type_errors}
 
 
-def _finalize_run(run_id, status, pairs_processed, models_created, models_promoted, errors):
+def _finalize_run(run_id, status, pairs_processed, models_created, models_promoted, errors, notes=None):
     # Recalibrate confidence formula when outcome log is rich enough
     try:
         from core.confidence.retrain import recalibrate_confidence
@@ -372,29 +651,49 @@ def _finalize_run(run_id, status, pairs_processed, models_created, models_promot
             run.models_created = models_created
             run.models_promoted = models_promoted
             run.error_message = "\n".join(errors[:20]) if errors else None
-            run.metadata_json = json.dumps({"errors": errors})
+            run.metadata_json = json.dumps({"errors": errors, "notes": notes or []})
             db.commit()
     finally:
         db.close()
 
 
-def list_training_runs(limit: int = 30) -> list[dict]:
+def _run_notes(row) -> list[str]:
+    try:
+        return list((json.loads(row.metadata_json or "{}") or {}).get("notes") or [])
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        return []
+
+
+def get_training_run(run_id: int) -> dict | None:
     db = SessionLocal()
     try:
-        rows = db.query(TrainingRun).order_by(TrainingRun.created_at.desc()).limit(limit).all()
-        return [
-            {
-                "id": r.id,
-                "run_type": r.run_type,
-                "status": r.status,
-                "started_at": r.started_at.isoformat() if r.started_at else None,
-                "completed_at": r.completed_at.isoformat() if r.completed_at else None,
-                "pairs_processed": r.pairs_processed,
-                "models_created": r.models_created,
-                "models_promoted": r.models_promoted,
-                "error_message": r.error_message,
-            }
-            for r in rows
-        ]
+        row = db.query(TrainingRun).filter(TrainingRun.id == run_id).first()
+        return _serialize_run(row) if row else None
     finally:
         db.close()
+
+
+def _serialize_run(r) -> dict:
+    return {
+        "id": r.id,
+        "run_type": r.run_type,
+        "status": r.status,
+        "started_at": r.started_at.isoformat() if r.started_at else None,
+        "completed_at": r.completed_at.isoformat() if r.completed_at else None,
+        "pairs_processed": r.pairs_processed,
+        "models_created": r.models_created,
+        "models_promoted": r.models_promoted,
+        "error_message": r.error_message,
+        "notes": _run_notes(r),
+    }
+
+
+def list_training_runs(limit: int = 30) -> list[dict]:
+    expire_stale_runs()
+    db = SessionLocal()
+    try:
+        rows = db.query(TrainingRun).order_by(TrainingRun.id.desc()).limit(limit).all()
+        return [_serialize_run(r) for r in rows]
+    finally:
+        db.close()
+

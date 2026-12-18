@@ -323,10 +323,69 @@ async def _run_prediction(
         await send_result(f"Prediction failed for {symbol}: {exc}")
 
 
+def _left(user_id: int) -> int:
+    from services.user_access import remaining_quota
+    return remaining_quota(user_id)
+
+
+def _spend_keyboard(yes_data: str, cost: int = 1) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(f"\u2705 Yes, use {cost}", callback_data=yes_data),
+        InlineKeyboardButton("Cancel", callback_data="go:cancel"),
+    ]])
+
+
+async def _ask_spend(user_id: int, what: str, yes_data: str, *, reply=None, edit=None) -> None:
+    """Every action that uses a prediction asks first ("Are you sure?")."""
+    ok, msg = await asyncio.to_thread(_check_user_access, user_id)
+    text = msg if not ok else (
+        f"{what} uses 1 prediction. You have {await asyncio.to_thread(_left, user_id)} left.\nAre you sure?"
+    )
+    markup = _spend_keyboard(yes_data) if ok else None
+    if edit is not None and await safe_edit(edit, text, reply_markup=markup) is not None:
+        return
+    await safe_reply(reply or edit, text, reply_markup=markup)
+
+
 async def handle_pair_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Pair button: ask before spending."""
     query = update.callback_query
     await query.answer()
     symbol = query.data.split(":", 1)[-1]
+    tg = query.from_user
+    user = await asyncio.to_thread(
+        get_or_register_telegram_user, str(query.message.chat_id),
+        tg.username if tg else None, tg.first_name if tg else None,
+    )
+    await _ask_spend(user.id, f"Analyze {symbol}", f"go:predict:{symbol}", edit=query.message)
+
+
+async def handle_spend_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Yes / Cancel on an "Are you sure?" message. Each message is answered once, so a
+    double tap can't spend twice."""
+    query = update.callback_query
+    await query.answer()
+    key = (query.message.chat_id, query.message.message_id)
+    done = context.bot_data.setdefault("spend_answered", set())
+    if key in done:
+        return
+    done.add(key)
+    if len(done) > 5000:
+        done.clear()
+        done.add(key)
+    parts = query.data.split(":")
+    if parts[1] == "cancel":
+        await safe_edit(query.message, "Cancelled. No prediction was used.")
+        return
+    if parts[1] == "best":
+        await safe_edit(query.message, "Starting the scan...")
+        await _run_best(update, query.message)
+        return
+    if parts[1] == "predict" and len(parts) > 2:
+        await _predict_from_query(query, parts[2])
+
+
+async def _predict_from_query(query, symbol: str):
     tg = query.from_user
     user = await asyncio.to_thread(
         get_or_register_telegram_user,
@@ -363,23 +422,12 @@ async def predict_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         tg.username if tg else None,
         tg.first_name if tg else None,
     )
-    status_msg = None
-
-    async def send_status(text):
-        nonlocal status_msg
-        status_msg = await safe_reply(update.message, text)
-
-    async def send_result(text):
-        try:
-            if status_msg:
-                if await safe_edit(status_msg, text) is None:
-                    await safe_reply(update.message, text)
-            else:
-                await safe_reply(update.message, text)
-        except Exception:
-            await safe_reply(update.message, text)
-
-    await _run_prediction(context.args[0], send_status, send_result, user.id, chat_id=chat_id)
+    try:
+        symbol = normalize_symbol(context.args[0])
+    except ValueError as exc:
+        await safe_reply(update.message, f"Error: {exc}")
+        return
+    await _ask_spend(user.id, f"Analyze {symbol}", f"go:predict:{symbol}", reply=update.message)
 
 
 async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -388,31 +436,37 @@ async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/best (and /scan): what can be entered right now, with the user's saved settings."""
+    """/best (and /scan): asks first, then scans with the user's saved settings."""
+    user = await _chat_user(update)
+    await _ask_spend(user.id, "Finding the best trade now (scans every pair once)", "go:best",
+                     reply=update.message)
+
+
+async def _run_best(update: Update, message):
     prefs = _prefs(str(update.effective_chat.id))
     if prefs.get("paused"):
-        await safe_reply(update.message, "Paused. /pause off to resume.")
+        await safe_reply(message, "Paused. /pause off to resume.")
         return
     from services.opportunities import scanning_blocked
     blocked = await asyncio.to_thread(scanning_blocked)
     if blocked:
-        await safe_reply(update.message, blocked)
+        await safe_reply(message, blocked)
         return
     user = await _chat_user(update)
     ok, msg = await asyncio.to_thread(_check_user_access, user.id)
     if not ok:
-        await safe_reply(update.message, msg)
+        await safe_reply(message, msg)
         return
     ok, quota_msg = await asyncio.to_thread(decrement_quota, user.id)
     if not ok:
-        await safe_reply(update.message, quota_msg)
+        await safe_reply(message, quota_msg)
         return
     from services.opportunities import scan
     from services.shared_profile import get_preferences, get_trading_profile
     p = await asyncio.to_thread(get_preferences, user.id)
     profile = await asyncio.to_thread(get_trading_profile, user.id)
     await safe_reply(
-        update.message,
+        message,
         f"Scanning the most tradeable pairs ({p['strategy'].upper()}, {p['trading_style']}, "
         f"min confidence {p['min_confidence']}%)... this takes about a minute.",
     )
@@ -424,7 +478,7 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as exc:
         await asyncio.to_thread(increment_quota, user.id)
         log.exception("Telegram scan failed")
-        await safe_reply(update.message, f"Scan failed: {exc}")
+        await safe_reply(message, f"Scan failed: {exc}")
         return
     lines = [out.get("message") or "Scan complete.", ""]
     for o in out.get("opportunities") or []:
@@ -445,7 +499,7 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             lines.append(f"{o['symbol']}: analysis failed")
     lines.append(f"\n({quota_msg})\n/signal PAIR for the full analysis.\n{DISCLAIMER}")
-    await safe_reply(update.message, "\n".join(lines))
+    await safe_reply(message, "\n".join(lines))
 
 
 async def _chat_user(update: Update):
@@ -942,6 +996,7 @@ def build_application():
     application.add_handler(CommandHandler("feedback", feedback_command))
     application.add_handler(CommandHandler("lot", lot_command))
     application.add_handler(CallbackQueryHandler(handle_pair_selection, pattern=r"^predict:"))
+    application.add_handler(CallbackQueryHandler(handle_spend_answer, pattern=r"^go:"))
     application.add_error_handler(_on_error)
     return application
 

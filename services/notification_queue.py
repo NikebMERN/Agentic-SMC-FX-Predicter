@@ -70,7 +70,9 @@ def format_confirmation_message(payload: dict) -> str:
         return "N/A" if raw in (None, "") else raw
     return (
         f"\u2705 READY TO ENTER - {value('symbol')} {value('direction')}\n"
-        f"Your waiting setup has confirmed. Check price before entering; "
+        f"Your WAIT FOR CONFIRMATION setup"
+        + (f" on {payload['timeframe']}" if payload.get("timeframe") else "")
+        + f" has changed to {value('direction')}. Check price before entering; "
         f"levels move if price has run.\n\n"
         f"Entry: {value('entry')}\nStop Loss: {value('stop_loss')}\n"
         f"Take Profit: {value('take_profit')}\nRisk Reward: {value('risk_reward')}\n"

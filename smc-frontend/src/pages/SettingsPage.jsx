@@ -14,7 +14,92 @@ const DEFAULT_PREFS = {
   max_daily_loss_pct: 3,
   web_signals_to_telegram: true,
   ready_alerts: true,
+  model_mode: "latest",
+  model_pins: {},
 };
+
+const MODEL_MODES = [
+  ["latest", "Latest model", "The newest approved AI model for each pair, updated automatically after retraining."],
+  ["pinned", "Choose a model", "Pick any model the app has ever trained, per pair and timeframe. Pairs you don't choose use the latest."],
+  ["rules", "Rules only", "No AI model: the SMC/ICT rule engine alone decides (confidence is capped at 70%)."],
+];
+
+function pct(v) {
+  return v == null ? "—" : `${Math.round(v * 100)}%`;
+}
+
+function ModelPicker({ prefs, set }) {
+  const [groups, setGroups] = useState(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    api("/my/models").then((r) => setGroups(r.groups || [])).catch((e) => setError(e.message));
+  }, []);
+  const pins = prefs.model_pins || {};
+
+  return (
+    <div className="space-y-4">
+      <div className="grid gap-2 sm:grid-cols-3">
+        {MODEL_MODES.map(([v, label, help]) => (
+          <button key={v} type="button" onClick={() => set({ model_mode: v })}
+            className={`rounded-xl border p-3 text-left ${prefs.model_mode === v ? "border-sky-500 bg-sky-600/15" : "border-slate-700 hover:border-slate-500"}`}>
+            <span className="block text-sm font-medium text-slate-100">{label}</span>
+            <span className="mt-1 block text-xs text-slate-400">{help}</span>
+          </button>
+        ))}
+      </div>
+      {prefs.model_mode === "pinned" && (
+        <div>
+          {error && <p className="text-sm text-red-300">{error}</p>}
+          {!groups && !error && <p className="text-sm text-slate-400">Loading models…</p>}
+          {groups && groups.length === 0 && (
+            <p className="rounded-lg border border-dashed border-slate-700 p-4 text-sm text-slate-400">
+              No AI models have been trained yet, so every analysis uses the rule engine. Models appear here after
+              the first successful retraining.
+            </p>
+          )}
+          {groups && groups.length > 0 && (
+            <div className="space-y-3">
+              {groups.map((g) => {
+                const chosen = pins[g.key] ? String(pins[g.key]) : "latest";
+                const v = g.versions.find((x) => String(x.id) === chosen);
+                return (
+                  <label key={g.key} className="block rounded-lg border border-slate-800 p-3 text-sm">
+                    <span className="font-medium text-slate-100">{g.symbol}</span>
+                    <span className="ml-2 text-xs text-slate-400">{g.interval} · {g.trading_style}</span>
+                    <select
+                      value={chosen}
+                      onChange={(e) => {
+                        const next = { ...pins };
+                        if (e.target.value === "latest") delete next[g.key];
+                        else next[g.key] = Number(e.target.value);
+                        set({ model_pins: next });
+                      }}
+                      className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
+                    >
+                      <option value="latest">Latest (follow the current champion)</option>
+                      {g.versions.map((x) => (
+                        <option key={x.id} value={x.id}>
+                          {x.name} · {x.model_type} · {x.trained_at ? new Date(`${x.trained_at}Z`).toLocaleDateString() : "?"}
+                          {x.is_champion ? " · current champion" : ` · ${x.status}`}
+                        </option>
+                      ))}
+                    </select>
+                    {v && (
+                      <span className="mt-1 block text-xs text-slate-500">
+                        Trained on {v.training_records ?? "?"} records · win rate {pct(v.win_rate)} · walk-forward {pct(v.walk_forward_score)}
+                        {!v.is_champion && " · not the current champion: it may score worse than the latest"}
+                      </span>
+                    )}
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 const DEFAULT_LIMITS = { max_risk_pct: 1, daily_loss_limit_pct: 3, max_trades_per_day: 4, confidence_floor: 35 };
 
 function Card({ title, subtitle, children }) {
@@ -223,6 +308,10 @@ export default function SettingsPage() {
         >
           <AnalysisOptions value={prefs} onChange={setPrefs} floor={limits.confidence_floor} />
           {errors.timeframes && <p className="mt-2 text-xs text-red-400">{errors.timeframes}</p>}
+        </Card>
+
+        <Card title="AI model" subtitle="Which AI model scores your analyses on the website and in Telegram.">
+          <ModelPicker prefs={prefs} set={set} />
         </Card>
 
         <Card title="Notifications">

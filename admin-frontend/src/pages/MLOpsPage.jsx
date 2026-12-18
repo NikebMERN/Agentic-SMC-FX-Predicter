@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client.js";
 import PageAlerts from "../components/PageAlerts.jsx";
+import TrainingReadiness from "../components/TrainingReadiness.jsx";
+import { useRetrain } from "../hooks/useRetrain.js";
 
 const TABS = ["overview", "models", "training", "backtests", "datasets", "promotions", "drift"];
 const metric = (value, digits = 3) => value == null ? "—" : Number(value).toFixed(digits);
@@ -18,6 +20,8 @@ export default function MLOpsPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [warning, setWarning] = useState("");
+  const [readinessKey, setReadinessKey] = useState(0);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -51,10 +55,22 @@ export default function MLOpsPage() {
     } catch (e) { setError(e.message); }
   }
 
+  const { start: startRetrain, running: retraining } = useRetrain({
+    onFinish: (_run, summary) => {
+      setNotice(""); setWarning(""); setError("");
+      if (summary.level === "success") setNotice(summary.text);
+      else if (summary.level === "warning") setWarning(summary.text);
+      else setError(summary.text);
+      setReadinessKey((k) => k + 1);
+      load();
+    },
+  });
+
   async function retrain() {
+    setNotice(""); setWarning(""); setError("");
     try {
-      const result = await api("/ml/retrain-now", { method: "POST", body: "{}" });
-      setNotice(`Retraining ${result.status}: ${result.models_created || 0} candidates created`);
+      const res = await startRetrain("/ml/retrain-now", {});
+      setNotice(`Retrain #${res.run_id} started — this page updates when it finishes.`);
       load();
     } catch (e) { setError(e.message); }
   }
@@ -70,9 +86,11 @@ export default function MLOpsPage() {
           <h1 className="text-xl font-semibold">ML Monitoring</h1>
           <p className="text-sm text-[#8b949e]">Champion/challenger registry, drift PSI, shadow feedback, promotion.</p>
         </div>
-        <button type="button" onClick={retrain} className="rounded bg-[#238636] px-4 py-2 text-sm text-white">Retrain now</button>
+        <button type="button" onClick={retrain} disabled={retraining} className="rounded bg-[#238636] px-4 py-2 text-sm text-white disabled:opacity-50">
+          {retraining ? "Retraining…" : "Retrain now"}
+        </button>
       </div>
-      <PageAlerts error={error} notice={notice} onClearNotice={() => setNotice("")} />
+      <PageAlerts error={error} notice={notice} warning={warning} onClearNotice={() => setNotice("")} onClearWarning={() => setWarning("")} />
       <div className="flex flex-wrap gap-2 border-b border-[#30363d] pb-2">
         {TABS.map((name) => (
           <button key={name} type="button" onClick={() => setTab(name)}
@@ -85,6 +103,7 @@ export default function MLOpsPage() {
 
       {tab === "overview" && (
         <div className="space-y-4">
+          <TrainingReadiness refreshKey={readinessKey} />
           <div className="grid gap-3 md:grid-cols-4">
             {[
               ["Dataset size", monitoring.dataset_size || 0],
@@ -147,22 +166,38 @@ export default function MLOpsPage() {
                 <td>{metric(row.metrics?.sharpe_ratio, 2)}</td><td>{metric(row.metrics?.max_drawdown, 2)}</td>
                 <td>{statusLabel(row) !== "champion" && <button type="button" onClick={() => activate(row.id)} className="text-[#2f81f7]">Rollback / activate</button>}</td>
               </tr>
-            ))}</tbody>
+            ))}
+            {!data.versions.length && <tr><td colSpan={11} className="py-3 text-[#8b949e]">No meta-models trained yet. Predictions run rule-only (with a confidence cap) until a retrain creates one.</td></tr>}
+            </tbody>
           </table>
         </div>
       )}
 
       {tab === "training" && (
         <table className="w-full text-left text-sm">
-          <thead className="text-[#8b949e]"><tr><th className="pb-2">ID</th><th>Type</th><th>Status</th><th>Pairs</th><th>Created</th><th>Promoted</th><th>Error</th></tr></thead>
+          <thead className="text-[#8b949e]"><tr><th className="pb-2">ID</th><th>Type</th><th>Status</th><th>Groups</th><th>Started (UTC)</th><th>Candidates</th><th>Promoted</th><th>Details</th></tr></thead>
           <tbody>{data.runs.map((row) => (
-            <tr key={row.id} className="border-t border-[#30363d]"><td className="py-2">{row.id}</td><td>{row.run_type}</td><td>{row.status}</td><td>{row.pairs_processed}</td><td>{row.started_at?.slice?.(0, 19) || "—"}</td><td>{row.models_promoted}</td><td className="text-[#f85149]">{row.error_message || "—"}</td></tr>
-          ))}</tbody>
+            <tr key={row.id} className="border-t border-[#30363d] align-top">
+              <td className="py-2">{row.id}</td><td>{row.run_type}</td>
+              <td className={row.status === "FAILED" ? "text-[#f85149]" : row.status === "SKIPPED" ? "text-[#e3b341]" : row.status === "RUNNING" ? "text-[#58a6ff]" : "text-[#3fb950]"}>{row.status}</td>
+              <td>{row.pairs_processed}</td><td>{row.started_at?.slice?.(0, 19).replace("T", " ") || "—"}</td>
+              <td>{row.models_created}</td><td>{row.models_promoted}</td>
+              <td className="max-w-md text-xs">
+                {row.error_message && <div className={row.status === "SKIPPED" ? "text-[#e3b341]" : "text-[#f85149]"}>{row.error_message}</div>}
+                {(row.notes || []).map((n) => <div key={n} className="text-[#8b949e]">{n}</div>)}
+                {!row.error_message && !(row.notes || []).length && "—"}
+              </td>
+            </tr>
+          ))}
+          {!data.runs.length && <tr><td colSpan={8} className="py-3 text-[#8b949e]">No training runs yet.</td></tr>}
+          </tbody>
         </table>
       )}
 
       {tab === "backtests" && (
-        <div className="space-y-3">{data.backtests.map((row) => (
+        <div className="space-y-3">
+          {!data.backtests.length && <p className="text-sm text-[#8b949e]">No walk-forward backtests yet — each trained candidate gets one.</p>}
+          {data.backtests.map((row) => (
           <article key={row.id} className="rounded border border-[#30363d] bg-[#161b22] p-4 text-sm">
             <div className="flex justify-between"><strong>{row.symbol} · {row.interval}</strong><span>{row.passed_promotion_gate ? "PASS" : "NOT PROMOTED"}</span></div>
             <div className="mt-2 grid gap-2 md:grid-cols-4">
@@ -182,6 +217,9 @@ export default function MLOpsPage() {
         ))}</div>
       )}
 
+      {tab === "datasets" && !(monitoring.datasets || []).length && (
+        <p className="text-sm text-[#8b949e]">No dataset snapshots yet — a retrain that trains saves one.</p>
+      )}
       {tab === "datasets" && (
         <table className="w-full text-left text-sm">
           <thead className="text-[#8b949e]"><tr><th className="pb-2">Version</th><th>Tier</th><th>Records</th><th>Status</th><th>Hash</th><th>Created</th></tr></thead>
@@ -192,7 +230,9 @@ export default function MLOpsPage() {
       )}
 
       {tab === "promotions" && (
-        <div className="space-y-3">{(monitoring.promotion_history || []).map((row) => (
+        <div className="space-y-3">
+          {!(monitoring.promotion_history || []).length && <p className="text-sm text-[#8b949e]">No promotion decisions yet.</p>}
+          {(monitoring.promotion_history || []).map((row) => (
           <article key={row.id} className="rounded border border-[#30363d] bg-[#161b22] p-4 text-sm">
             <div className="flex justify-between"><strong>Candidate #{row.candidate_model_version_id}</strong><span className={row.statistically_better ? "text-[#3fb950]" : "text-[#f85149]"}>{row.statistically_better ? "IMPROVED" : "REJECTED"}</span></div>
             <p className="mt-1 text-xs text-[#8b949e]">{(row.reasons || []).join("; ") || "All promotion gates passed"}</p>

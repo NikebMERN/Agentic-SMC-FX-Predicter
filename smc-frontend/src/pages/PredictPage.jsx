@@ -9,6 +9,7 @@ import TradeEntryFeedback from "../components/TradeEntryFeedback.jsx";
 import ReadyMark from "../components/ReadyMark.jsx";
 import RiskPlanner from "../components/RiskPlanner.jsx";
 import { pipSizeFor } from "../utils/riskMath.js";
+import { confirmSpend, quotaChanged } from "../components/SpendConfirm.jsx";
 import { isTradeAction } from "../utils/tradeActions.js";
 
 const ACTION_LABEL = {
@@ -124,6 +125,15 @@ export default function PredictPage() {
       setShowDisclosure(true);
       return;
     }
+    const styleName = { scalping: "Scalping", intraday: "Intraday", swing: "Swing" }[o.trading_style] || "Your";
+    if (!(await confirmSpend({
+      cost: 1,
+      action: `Analyze ${sym}`,
+      detail: `${styleName} analysis${tf ? ` on ${tf}` : ""}. If it says WAIT, the READY TO ENTER alert later uses 1 more, only if it fires.`,
+    }))) {
+      setAutoRunNotice("");
+      return;
+    }
     setLoading(true);
     setError("");
     setTradeError("");
@@ -164,6 +174,7 @@ export default function PredictPage() {
         const me = await api("/me");
         setProfile(me);
       }
+      quotaChanged();
     } catch (err) {
       if (err.status === 401) {
         setError("Session expired — please sign in again.");
@@ -226,13 +237,13 @@ export default function PredictPage() {
     }
   }
 
-  async function submitTradeEntry(reviewId, feedback) {
+  async function submitTradeEntry(reviewId, feedback, entry = null) {
     setTradeEntryBusy(true);
     setTradeError("");
     try {
       await api(`/my/reviews/${reviewId}/feedback`, {
         method: "POST",
-        body: JSON.stringify({ feedback, kind: "trade_entry" }),
+        body: JSON.stringify({ feedback, kind: "trade_entry", ...(entry ? { entry } : {}) }),
       });
       setTradeEntryReview((prev) =>
         prev ? { ...prev, can_record_trade_entry: false, user_trade_entry: feedback } : prev,

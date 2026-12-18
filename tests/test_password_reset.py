@@ -99,6 +99,7 @@ def test_change_password_requires_current(client, admin_token):
 def test_forgot_for_regular_user_sends_nothing(client, outbox):
     client.post("/register", json={
         "username": "dave", "email": "dave@test.local", "password": "pw123456"})
+    outbox.clear()                # sign-up itself sends the email verification code
     r = client.post("/admin/api/forgot", json={"email": "dave@test.local"})
     assert r.status_code == 200  # generic response either way
     assert outbox == []          # but no admin reset mail for non-admins

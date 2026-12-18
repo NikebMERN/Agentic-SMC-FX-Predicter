@@ -26,18 +26,30 @@ def validate_password(password: str) -> str | None:
         return f"Password must be at least {MIN_PASSWORD_LENGTH} characters"
     return None
 
-def register_user(username: str, email: str, password: str):
+def register_user(username: str, email: str, password: str, *, ip_hash: str | None = None,
+                  device_hash: str | None = None, verified: bool = False):
+    """New account with 0 predictions; the free trial comes with email verification
+    (services/email_verification.py). verified=True when verification is switched off."""
+    from services.email_verification import canonical_email, grant_trial_if_eligible
+
     db = SessionLocal()
     try:
         user = User(
             username=username,
             email=email,
+            email_canonical=canonical_email(email),
             password_hash=hash_password(password),
             status="active",
             is_active=True,
-            signals_remaining=DEFAULT_SIGNALS_QUOTA,
+            signals_remaining=0,
+            signup_ip_hash=ip_hash,
+            signup_device_hash=device_hash,
         )
         db.add(user)
+        db.flush()
+        if verified:
+            user.email_verified_at = datetime.utcnow()
+            grant_trial_if_eligible(db, user)
         db.commit()
         db.refresh(user)
         return user
@@ -50,11 +62,16 @@ def register_user(username: str, email: str, password: str):
 def login_user(email: str, password: str):
     db = SessionLocal()
     try:
-        user = db.query(User).filter(User.email == email).first()
+        from sqlalchemy import func
+        user = db.query(User).filter(func.lower(User.email) == (email or "").strip().lower()).first()
         if not user:
             return None, "invalid_credentials"
         if not check_password(password, user.password_hash):
             return None, "invalid_credentials"
+        if user.role != "admin" and not user.email_verified_at and not user.email.endswith("@telegram.local"):
+            from services.email_verification import verification_required
+            if verification_required():
+                return None, "email_unverified"
         status = getattr(user, "status", "active" if user.is_active else "pending")
         if status == "banned" or (not user.is_active and status != "pending"):
             return None, "account_suspended"
@@ -139,6 +156,7 @@ def approve_user(user_id: int, signals_remaining: int) -> User | None:
         user.status = "active"
         user.is_active = True
         user.signals_remaining = max(0, int(signals_remaining))
+        user.email_verified_at = user.email_verified_at or datetime.utcnow()  # admin vouches
         db.commit()
         db.refresh(user)
         return user

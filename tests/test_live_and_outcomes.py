@@ -123,7 +123,10 @@ def test_restart_local_runner_and_clear_message(client, admin_token, monkeypatch
     monkeypatch.delenv("SYSTEM_RESTART_WEBHOOK", raising=False)
     monkeypatch.setattr(rm, "_local_restart_handler", None)
     cap = client.get("/admin/api/system/restart", headers=h).get_json()
-    assert cap["available"] is False and "Deploy Hook" in cap["detail"]
+    monkeypatch.delenv("RENDER_API_KEY", raising=False)
+    monkeypatch.setattr(rm, "_gunicorn_worker", False)
+    cap = client.get("/admin/api/system/restart", headers=h).get_json()
+    assert cap["available"] is False and "SINGLE_SERVICE" in cap["detail"]
 
     calls = []
     rm.register_local_restart(lambda: calls.append(1))
@@ -152,4 +155,4 @@ def test_alembic_head_is_settings_text_migration():
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
-    assert ScriptDirectory.from_config(Config("alembic.ini")).get_current_head() == "012_wallet_positions"
+    assert ScriptDirectory.from_config(Config("alembic.ini")).get_current_head() == "015_entry_watches"

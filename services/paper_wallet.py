@@ -50,6 +50,7 @@ def serialize(p: WalletPosition) -> dict:
         "entry": p.entry_price, "stop_loss": p.stop_loss, "take_profit": p.take_profit,
         "lot_size": p.lot_size, "risk_amount": p.risk_amount, "reward_amount": p.reward_amount,
         "risk_pct": p.risk_pct, "balance_at_entry": p.balance_at_entry,
+        "levels_source": p.levels_source or "ai",
         "status": p.status, "close_reason": p.close_reason, "pnl": p.pnl,
         "balance_before": p.balance_before, "balance_after": p.balance_after,
         "opened_at": p.opened_at.isoformat() if p.opened_at else None,
@@ -57,9 +58,143 @@ def serialize(p: WalletPosition) -> dict:
     }
 
 
-def open_position(user_id: int, prediction_id: int) -> tuple[dict | None, str]:
-    """Size and record the trade. Returns (position, message); position None when skipped."""
+class EntryError(ValueError):
+    """Invalid entry details; the message is safe to show the user."""
+
+
+def _pip_value_usd(symbol: str, entry: float) -> tuple[float, float]:
+    """(pip size, USD value of one pip for one standard lot)."""
+    from engine.risk_calc import _quote_usd_rate, contract_size_for, pip_size_for
+
+    pip = pip_size_for(symbol)
+    rate, _ = _quote_usd_rate(symbol[3:])
+    value = pip * contract_size_for(symbol) * (rate if rate else (1.0 / entry if symbol.startswith("USD") else 1.0))
+    return pip, value
+
+
+def entry_plan(user_id: int, prediction_id: int) -> dict | None:
+    """What the "I entered" form needs: the signal's levels and our lot for the user's balance."""
     from engine.risk_calc import pip_calculator
+    from services.shared_profile import get_trading_profile
+
+    db = SessionLocal()
+    try:
+        review = db.query(PredictionReview).filter(
+            PredictionReview.id == prediction_id, PredictionReview.user_id == user_id
+        ).first()
+        if not review:
+            return None
+        symbol = review.symbol.upper()
+        side = _side(review.predicted_action)
+        entry, stop, target = review.entry_price, review.invalidation_price, review.target_price
+        tracked = db.query(WalletPosition.id).filter(WalletPosition.prediction_id == prediction_id).first()
+    finally:
+        db.close()
+    profile = get_trading_profile(user_id)
+    out = {
+        "prediction_id": prediction_id, "symbol": symbol, "side": side,
+        "entry": entry, "stop_loss": stop, "take_profit": target,
+        "balance": profile.get("balance"), "risk_pct": profile.get("risk_pct"),
+        "already_tracked": bool(tracked), "suggested": None,
+    }
+    if side and entry and stop and target:
+        pip, pip_value = _pip_value_usd(symbol, float(entry))
+        out.update({"pip_size": pip, "pip_value_per_lot_usd": round(pip_value, 4)})
+        if profile.get("balance"):
+            try:
+                calc = pip_calculator(symbol, entry, stop, target, balance=profile["balance"],
+                                      risk_pct=profile["risk_pct"])
+                out["suggested"] = {k: calc[k] for k in ("lot_size", "risk_amount", "reward_amount", "sl_pips", "tp_pips", "warning")}
+            except ValueError:
+                pass
+    return out
+
+
+def _own_levels(side: str, symbol: str, details: dict, review) -> dict:
+    """Validate the user's own entry, stop, target and lot."""
+    def num(key, default=None):
+        raw = details.get(key, default)
+        if raw in (None, ""):
+            return None
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            raise EntryError(f"{key.replace('_', ' ').capitalize()} must be a number") from None
+        if v <= 0:
+            raise EntryError(f"{key.replace('_', ' ').capitalize()} must be positive")
+        return v
+
+    entry = num("entry", review.entry_price)
+    stop, target, lot = num("stop_loss"), num("take_profit"), num("lot_size")
+    if not entry or not stop or not target or not lot:
+        raise EntryError("Enter your entry price, stop loss, take profit and lot size")
+    if side == "BUY" and not stop < entry < target:
+        raise EntryError("For a BUY the stop loss must be below the entry and the take profit above it")
+    if side == "SELL" and not target < entry < stop:
+        raise EntryError("For a SELL the stop loss must be above the entry and the take profit below it")
+    if not 0.01 <= lot <= 100:
+        raise EntryError("Lot size must be between 0.01 and 100")
+    if abs(entry - (review.entry_price or entry)) / entry > 0.2:
+        raise EntryError("That entry price is far from this signal's price; check it")
+    pip, pip_value = _pip_value_usd(symbol, entry)
+    lot = round(lot, 2)
+    return {
+        "entry": entry, "stop": stop, "target": target, "lot": lot,
+        "risk": round(lot * abs(entry - stop) / pip * pip_value, 2),
+        "reward": round(lot * abs(target - entry) / pip * pip_value, 2),
+    }
+
+
+def validate_entry(user_id: int, prediction_id: int, details: dict | None) -> None:
+    """Raise EntryError if the "I entered" details are invalid (writes nothing)."""
+    details = details or {}
+    if details.get("balance") not in (None, ""):
+        try:
+            b = float(details["balance"])
+        except (TypeError, ValueError):
+            raise EntryError("Wallet size must be a number") from None
+        if not 1 <= b <= 100_000_000:
+            raise EntryError("Wallet size must be between $1 and $100,000,000")
+    levels = str(details.get("levels") or "ai").lower()
+    if levels not in ("ai", "own"):
+        raise EntryError("levels must be 'ai' or 'own'")
+    if levels == "own":
+        db = SessionLocal()
+        try:
+            review = db.query(PredictionReview).filter(
+                PredictionReview.id == prediction_id, PredictionReview.user_id == user_id
+            ).first()
+            if not review:
+                return
+            side = _side(review.predicted_action)
+            if side:
+                _own_levels(side, review.symbol.upper(), details, review)
+        finally:
+            db.close()
+
+
+def open_position(user_id: int, prediction_id: int, details: dict | None = None) -> tuple[dict | None, str]:
+    """Size and record the trade. Returns (position, message); position None when skipped.
+
+    details (optional, from the "I entered" form):
+      balance      - the wallet size to use; saved as the user's balance
+      levels       - "ai" (our lot, stop and target) or "own"
+      lot_size, entry, stop_loss, take_profit - required for "own"
+    Raises EntryError for invalid details.
+    """
+    from engine.risk_calc import pip_calculator
+
+    details = details or {}
+    if details.get("balance") not in (None, ""):
+        try:
+            new_balance = float(details["balance"])
+        except (TypeError, ValueError):
+            raise EntryError("Wallet size must be a number") from None
+        if not 1 <= new_balance <= 100_000_000:
+            raise EntryError("Wallet size must be between $1 and $100,000,000")
+    else:
+        new_balance = None
+    own = str(details.get("levels") or "ai").lower() == "own"
 
     db = SessionLocal()
     try:
@@ -73,20 +208,34 @@ def open_position(user_id: int, prediction_id: int) -> tuple[dict | None, str]:
             return None, "Signal not found"
         side = _side(review.predicted_action)
         entry, stop, target = review.entry_price, review.invalidation_price, review.target_price
-        if not side or not entry or not stop or not target:
+        if not side:
+            return None, "Not tracked in the wallet: this signal has no BUY/SELL direction"
+        if own:
+            mine = _own_levels(side, review.symbol.upper(), details, review)
+            entry, stop, target = mine["entry"], mine["stop"], mine["target"]
+        elif not entry or not stop or not target:
             return None, "Not tracked in the wallet: this signal has no entry, stop and target"
+        if new_balance is not None:
+            from services.shared_profile import set_balance
+            set_balance(user_id, new_balance)
+            db.expire_all()
         acct = _default_account(db, user_id)
         balance = float(acct.balance or 0) if acct else 0.0
         if not acct or balance <= 0:
             return None, "Not tracked in the wallet: set your account balance in Settings first"
-        risk_pct = round(float(acct.base_risk_pct or 0.01) * 100, 4)
-        calc = pip_calculator(review.symbol, entry, stop, target, balance=balance, risk_pct=risk_pct)
+        if own:
+            lot, risk, reward = mine["lot"], mine["risk"], mine["reward"]
+            risk_pct = round(risk / balance * 100, 4)
+        else:
+            risk_pct = round(float(acct.base_risk_pct or 0.01) * 100, 4)
+            calc = pip_calculator(review.symbol, entry, stop, target, balance=balance, risk_pct=risk_pct)
+            lot, risk, reward = calc["lot_size"], calc["risk_amount"], calc["reward_amount"]
         pos = WalletPosition(
             user_id=user_id, account_id=acct.id, prediction_id=prediction_id,
             symbol=review.symbol.upper(), side=side, entry_price=float(entry),
             stop_loss=float(stop), take_profit=float(target),
-            lot_size=calc["lot_size"], risk_amount=calc["risk_amount"],
-            reward_amount=calc["reward_amount"], risk_pct=risk_pct,
+            lot_size=lot, risk_amount=risk, reward_amount=reward, risk_pct=risk_pct,
+            levels_source="own" if own else "ai",
             balance_at_entry=round(balance, 2), status="open", opened_at=datetime.utcnow(),
         )
         db.add(pos)
@@ -96,6 +245,9 @@ def open_position(user_id: int, prediction_id: int) -> tuple[dict | None, str]:
         return serialize(pos), (
             f"Wallet: {pos.lot_size} lots, risking ${pos.risk_amount:,.2f} to make ${pos.reward_amount:,.2f}"
         )
+    except EntryError:
+        db.rollback()
+        raise
     except Exception:
         db.rollback()
         log.exception("open_position failed for review %s", prediction_id)

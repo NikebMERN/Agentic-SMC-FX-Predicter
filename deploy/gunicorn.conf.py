@@ -27,6 +27,9 @@ def post_worker_init(worker):
     if SINGLE_SERVICE:
         from run import start_single_service_background
         start_single_service_background()
+        # Admin "Restart platform": this worker exits and the master starts a fresh one.
+        from services.runtime_monitor import register_gunicorn_worker
+        register_gunicorn_worker()
 
 
 def worker_exit(server, worker):

@@ -39,6 +39,8 @@ export default defineConfig(({ mode }) => ({
         "/register",
         "/forgot-password",
         "/reset-password",
+        "/verify-email",
+        "/resend-verification",
         "/me",
         "/my",
         "/analyze",

@@ -81,6 +81,16 @@ export async function api(path, options = {}) {
   return body;
 }
 
+/** Random id kept in this browser, sent at sign-up so one device gets one free trial. */
+export function deviceId() {
+  let id = localStorage.getItem("sf_device");
+  if (!id) {
+    id = (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    localStorage.setItem("sf_device", id);
+  }
+  return id;
+}
+
 export async function login(email, password) {
   const res = await fetch("/login", {
     method: "POST",

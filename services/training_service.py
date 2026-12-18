@@ -159,7 +159,9 @@ def assess_training_readiness(
 ) -> dict:
     """Cross-check user feedback vs market verification and decide if ML-ready."""
     features = _parse_features(row.features_json)
-    feature_count = len(features)
+    # Same rule as build_training_sample: the meta-feature block when present.
+    meta = features.get("meta_features")
+    feature_count = len(meta) if isinstance(meta, dict) and len(meta) >= MIN_FEATURE_KEYS else len(features)
     blockers: list[str] = []
     user_feedback = effective_outcome_feedback(uf)
     market_direction = mv.actual_direction if mv else None
@@ -219,7 +221,9 @@ def assess_training_readiness(
         elif review_status == "verification_failed" or not mv or not market_direction:
             suggested_status = "NEEDS_MORE_DATA"
             suggested_quality = 0.2
-        elif feature_count < MIN_FEATURE_KEYS or row.final_label not in VALID_TRAINING_LABELS:
+        elif feature_count < MIN_FEATURE_KEYS or (
+            row.final_label not in VALID_TRAINING_LABELS and row.final_label not in META_BINARY_LABELS
+        ):
             suggested_status = "NEEDS_MORE_DATA"
             suggested_quality = 0.25
         elif auto_approve and training_ready:
@@ -335,13 +339,19 @@ def reconcile_training_record(
         row.label_from_user = label_user
         row.final_label = final_label
         row.conflict = conflict
-        readiness = _apply_cross_check(row, review, uf, mv)
+        locked = bool(row.admin_locked)
+        if locked:
+            # The admin decided this record: re-check labels and score, keep the decision.
+            readiness = assess_training_readiness(row, review, uf, mv)
+        else:
+            readiness = _apply_cross_check(row, review, uf, mv)
         from services.feedback_validation import validate_feedback
         validation = validate_feedback(row, review, uf, mv, so)
-        row.dataset_tier = validation["tier"]
         row.validation_score = validation["score"]
         row.validation_reasons_json = json.dumps(validation["reasons"])
-        row.suspicious = validation["suspicious"]
+        if not locked:
+            row.dataset_tier = validation["tier"]
+            row.suspicious = validation["suspicious"]
         if validation["duplicate_feedback_id"]:
             duplicate_feedback = db.query(UserFeedback).filter(
                 UserFeedback.id == validation["duplicate_feedback_id"]
@@ -359,10 +369,14 @@ def reconcile_training_record(
         if conflict and not was_conflict and review and review.user_id:
             user = db.query(User).filter(User.id == review.user_id).first()
             username = user.username if user else f"user#{review.user_id}"
-            notify_admin(
-                f"Feedback conflict: {username} reported {outcome_fb or '?'} on "
-                f"{review.symbol} {review.predicted_action}, but market moved {mv.actual_direction if mv else '?'}."
-            )
+            try:
+                from services.notifier import notify_admin
+                notify_admin(
+                    f"Feedback conflict: {username} reported {outcome_fb or '?'} on "
+                    f"{review.symbol} {review.predicted_action}, but market moved {mv.actual_direction if mv else '?'}."
+                )
+            except Exception:  # a Telegram problem must not fail the record update
+                log.warning("Could not notify the admin about the feedback conflict", exc_info=True)
             log.warning(
                 "Feedback conflict for user %s review %s: user=%s market=%s",
                 username, prediction_id, outcome_fb, mv.actual_direction if mv else None,
@@ -383,6 +397,39 @@ def reconcile_training_record(
         return None
     finally:
         db.close()
+
+
+MIN_VALIDATION_SCORE = 0.75
+
+
+def training_eligible_filters() -> tuple:
+    """SQLAlchemy filters for records the meta-model may train on.
+
+    Automatic path: approved, APPROVED/GOLD tier, not suspicious, validation score
+    at least MIN_VALIDATION_SCORE. A record an admin approved by hand counts even
+    when its automatic score is lower: the admin vouched for it.
+    """
+    from sqlalchemy import or_
+
+    return (
+        TrainingRecord.admin_status == "APPROVED",
+        TrainingRecord.dataset_tier.in_(("APPROVED", "GOLD")),
+        TrainingRecord.suspicious.is_(False),
+        or_(
+            TrainingRecord.validation_score >= MIN_VALIDATION_SCORE,
+            TrainingRecord.admin_locked.is_(True),
+        ),
+    )
+
+
+def is_training_eligible(row: TrainingRecord) -> bool:
+    """Python twin of training_eligible_filters() for one loaded record."""
+    return (
+        row.admin_status == "APPROVED"
+        and row.dataset_tier in ("APPROVED", "GOLD")
+        and not row.suspicious
+        and (bool(row.admin_locked) or (row.validation_score or 0) >= MIN_VALIDATION_SCORE)
+    )
 
 
 def sync_training_records(limit: int = 500) -> int:
@@ -411,18 +458,34 @@ def list_training_records(
     try:
         q = db.query(TrainingRecord).order_by(TrainingRecord.id.desc())
         if conflicts_only:
-            q = q.filter(TrainingRecord.conflict.is_(True), TrainingRecord.admin_status == "PENDING_REVIEW")
+            # Needs a human: user/market conflict or flagged suspicious, not decided yet.
+            from sqlalchemy import or_
+            q = q.filter(
+                or_(TrainingRecord.conflict.is_(True), TrainingRecord.suspicious.is_(True)),
+                TrainingRecord.admin_locked.is_(False),
+            )
         elif status:
             q = q.filter(TrainingRecord.admin_status == status.upper())
         rows = q.limit(limit).all()
+        # Batch-load the related rows (one query each instead of four per record:
+        # on a remote database the per-record queries made this page very slow).
+        pids = [r.prediction_id for r in rows]
+        reviews = {x.id: x for x in db.query(PredictionReview).filter(PredictionReview.id.in_(pids)).all()} if pids else {}
+        user_ids = {x.user_id for x in reviews.values() if x.user_id}
+        users = {x.id: x for x in db.query(User).filter(User.id.in_(user_ids)).all()} if user_ids else {}
+        feedbacks: dict = {}
+        verifications: dict = {}
+        if pids:
+            for x in db.query(UserFeedback).filter(UserFeedback.prediction_id.in_(pids)).order_by(UserFeedback.id.asc()).all():
+                feedbacks.setdefault(x.prediction_id, x)
+            for x in db.query(MarketVerification).filter(MarketVerification.prediction_id.in_(pids)).order_by(MarketVerification.id.asc()).all():
+                verifications.setdefault(x.prediction_id, x)
         out = []
         for r in rows:
-            review = db.query(PredictionReview).filter(PredictionReview.id == r.prediction_id).first()
-            user = None
-            if review and review.user_id:
-                user = db.query(User).filter(User.id == review.user_id).first()
-            uf = db.query(UserFeedback).filter(UserFeedback.prediction_id == r.prediction_id).first()
-            mv = db.query(MarketVerification).filter(MarketVerification.prediction_id == r.prediction_id).first()
+            review = reviews.get(r.prediction_id)
+            user = users.get(review.user_id) if review and review.user_id else None
+            uf = feedbacks.get(r.prediction_id)
+            mv = verifications.get(r.prediction_id)
             readiness = assess_training_readiness(r, review, uf, mv)
             if ready_only and not readiness["training_ready"]:
                 continue
@@ -458,6 +521,8 @@ def list_training_records(
                 "suspicious": r.suspicious,
                 "institutional_example": r.institutional_example,
                 "duplicate_of_id": r.duplicate_of_id,
+                "admin_locked": bool(r.admin_locked),
+                "training_eligible": is_training_eligible(r),
                 "admin_notes": r.admin_notes,
                 "auto_approved": r.admin_status == "APPROVED" and (r.admin_notes or "").startswith("Auto-approved"),
                 "needs_manual_review": needs_manual_review(r),
@@ -488,14 +553,78 @@ def review_training_record(
         row = db.query(TrainingRecord).filter(TrainingRecord.id == record_id).first()
         if not row:
             return None
-        row.admin_status = admin_status.upper()
+        status = admin_status.upper()
+        row.admin_status = status
         row.admin_notes = admin_notes
         if label_quality_score is not None:
             row.label_quality_score = label_quality_score
+        if status == "APPROVED":
+            # An admin approval is what makes the record trainable: tier and the
+            # duplicate/conflict flag follow the decision and survive re-checks.
+            row.admin_locked = True
+            row.suspicious = False
+            if row.dataset_tier != "GOLD":
+                row.dataset_tier = "APPROVED"
+        elif status == "REJECTED":
+            row.admin_locked = True
+            row.dataset_tier = "REJECTED"
+        else:
+            # Back to automatic handling.
+            row.admin_locked = False
         row.reviewed_at = datetime.utcnow()
         db.commit()
         db.refresh(row)
-        return row
+        unlocked = not row.admin_locked
+        prediction_id = row.prediction_id
+    finally:
+        db.close()
+    if unlocked:
+        # Handed back to automatic handling: recompute tier/flags now.
+        return reconcile_training_record(prediction_id) or row
+    return row
+
+
+def approve_clean_records(limit: int = 1000) -> dict:
+    """Approve, in one go, every record the automatic checks already trust.
+
+    "Clean" = validation tier APPROVED/GOLD (score 0.75+: market replay, SL/TP
+    outcome, realized R), not suspicious, no user/market conflict, a usable
+    feature snapshot and label, and no admin decision yet. This is the bulk
+    version of pressing Approve on each such record when the training policy
+    requires admin approval.
+    """
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(TrainingRecord)
+            .filter(
+                TrainingRecord.admin_status.in_(tuple(AUTO_REVIEW_STATUSES)),
+                TrainingRecord.dataset_tier.in_(("APPROVED", "GOLD")),
+                TrainingRecord.suspicious.is_(False),
+                TrainingRecord.conflict.is_(False),
+                TrainingRecord.admin_locked.is_(False),
+                TrainingRecord.validation_score >= MIN_VALIDATION_SCORE,
+            )
+            .order_by(TrainingRecord.id.asc())
+            .limit(limit)
+            .all()
+        )
+        pids = [r.prediction_id for r in rows]
+        reviews = {x.id: x for x in db.query(PredictionReview).filter(PredictionReview.id.in_(pids)).all()} if pids else {}
+        approved = skipped = 0
+        now = datetime.utcnow()
+        for row in rows:
+            if build_training_sample(row, reviews.get(row.prediction_id)) is None:
+                skipped += 1
+                continue
+            row.admin_status = "APPROVED"
+            row.admin_locked = True
+            row.label_quality_score = max(row.label_quality_score or 0, 0.85)
+            row.reviewed_at = now
+            row.admin_notes = row.admin_notes or "Approved in bulk: clean, market-verified record"
+            approved += 1
+        db.commit()
+        return {"approved": approved, "skipped": skipped}
     finally:
         db.close()
 
@@ -515,12 +644,7 @@ def export_training_dataset(
     try:
         q = db.query(TrainingRecord).order_by(TrainingRecord.id.desc())
         if approved_only:
-            q = q.filter(
-                TrainingRecord.admin_status == "APPROVED",
-                TrainingRecord.dataset_tier.in_(("APPROVED", "GOLD")),
-                TrainingRecord.suspicious.is_(False),
-                TrainingRecord.validation_score >= 0.75,
-            )
+            q = q.filter(*training_eligible_filters())
         rows = q.limit(limit).all()
         out = []
         for r in rows:

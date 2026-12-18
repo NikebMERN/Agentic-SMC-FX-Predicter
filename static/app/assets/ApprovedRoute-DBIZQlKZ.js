@@ -1,0 +1,1 @@
+import{b as r,j as s}from"./index-BSj9Wfhb.js";function u({children:t}){const{profile:e}=r();return e?.status==="banned"?s.jsx("div",{className:"rounded-lg border border-red-800 bg-red-950/40 p-6 text-center text-red-200",children:"Your account is suspended. Contact support."}):t}export{u as A};

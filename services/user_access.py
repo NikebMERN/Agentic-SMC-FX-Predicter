@@ -58,7 +58,12 @@ def activate_pending_user(user_id: int) -> User | None:
         db.close()
 
 
-def decrement_quota(user_id: int) -> tuple[bool, str]:
+def decrement_quota(user_id: int, amount: int = 1) -> tuple[bool, str]:
+    """Spend `amount` predictions at once, or none. Atomic: two analyses started at the
+    same moment can never both spend the last prediction."""
+    from sqlalchemy import update
+
+    amount = max(1, int(amount))
     activate_pending_user(user_id)
     db = SessionLocal()
     try:
@@ -66,22 +71,41 @@ def decrement_quota(user_id: int) -> tuple[bool, str]:
         ok, msg = can_use_predictions(user)
         if not ok:
             return False, msg
-        user.signals_remaining -= 1
+        result = db.execute(
+            update(User)
+            .where(User.id == user_id, User.signals_remaining >= amount)
+            .values(signals_remaining=User.signals_remaining - amount)
+        )
         db.commit()
-        return True, f"Quota remaining: {user.signals_remaining}"
+        if result.rowcount != 1:
+            left = db.query(User.signals_remaining).filter(User.id == user_id).scalar() or 0
+            if left <= 0:
+                return False, can_use_predictions(db.query(User).filter(User.id == user_id).first())[1]
+            return False, f"This needs {amount} predictions and you have {left} left."
+        left = db.query(User.signals_remaining).filter(User.id == user_id).scalar()
+        return True, f"Quota remaining: {left}"
     finally:
         db.close()
 
 
 def increment_quota(user_id: int, amount: int = 1) -> None:
-    """Refund prediction quota (e.g. after a failed analyze/predict)."""
+    """Refund prediction quota (e.g. after a failed analyze/predict). Atomic."""
+    from sqlalchemy import update
+
     if amount <= 0:
         return
     db = SessionLocal()
     try:
-        user = db.query(User).filter(User.id == user_id).first()
-        if user:
-            user.signals_remaining += amount
-            db.commit()
+        db.execute(update(User).where(User.id == user_id)
+                   .values(signals_remaining=User.signals_remaining + int(amount)))
+        db.commit()
+    finally:
+        db.close()
+
+
+def remaining_quota(user_id: int) -> int:
+    db = SessionLocal()
+    try:
+        return int(db.query(User.signals_remaining).filter(User.id == user_id).scalar() or 0)
     finally:
         db.close()

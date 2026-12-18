@@ -7,7 +7,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from datetime import datetime
 from sqlalchemy import (  # type: ignore
     Column, Integer, String, Float, DateTime, Enum, ForeignKey, Boolean, Index,
-    UniqueConstraint, Text,
+    UniqueConstraint, Text, false as sa_false,
 )
 from sqlalchemy.orm import relationship  # type: ignore
 from db.session import Base
@@ -28,6 +28,12 @@ class User(Base):
     must_change_password = Column(Boolean, default=False, nullable=False)
     signals_remaining = Column(Integer, default=5, nullable=False)
     risk_disclosure_accepted_at = Column(DateTime, nullable=True)
+    # Email verification + one free trial per person (services/email_verification.py)
+    email_verified_at = Column(DateTime, nullable=True)
+    email_canonical = Column(String(120), nullable=True, index=True)
+    signup_ip_hash = Column(String(64), nullable=True, index=True)
+    signup_device_hash = Column(String(64), nullable=True, index=True)
+    trial_granted_at = Column(DateTime, nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     telegram = relationship("TelegramLink", back_populates="user", uselist=False)
@@ -67,6 +73,18 @@ class Setting(Base):
     key = Column(String(64), primary_key=True)
     value = Column(Text, nullable=False)  # pair lists exceed 512 chars
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class EmailVerification(Base):
+    """One-time 6-digit code (stored hashed) that confirms a new account's email."""
+    __tablename__ = 'email_verifications'
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    code_hash = Column(String(255), nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    attempts = Column(Integer, default=0, nullable=False)
+    used = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 class PasswordReset(Base):
@@ -311,6 +329,7 @@ class AlertEvent(Base):
     sent_at = Column(DateTime, default=datetime.utcnow, index=True)
     status = Column(String(16), default='SENT', nullable=False)
     error_message = Column(Text, nullable=True)
+    signal_key = Column(String(64), nullable=True, index=True)  # SYMBOL|ACTION|INTERVAL
 
 
 class ExportJob(Base):
@@ -486,6 +505,9 @@ class TrainingRecord(Base):
     duplicate_of_id = Column(Integer, ForeignKey('training_records.id', ondelete='SET NULL'), nullable=True)
     suspicious = Column(Boolean, default=False, nullable=False, index=True)
     institutional_example = Column(Boolean, default=False, nullable=False, index=True)
+    # Set when an admin approves/rejects or edits governance: automatic re-checks then
+    # keep admin_status, dataset_tier and suspicious as the admin left them.
+    admin_locked = Column(Boolean, default=False, server_default=sa_false(), nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
     prediction = relationship("PredictionReview", back_populates="training_record")
@@ -623,6 +645,35 @@ class ConfirmationWatch(Base):
     )
 
 
+class EntryWatch(Base):
+    """A BUY/SELL signal the user chose to watch: message them when price reaches the
+    entry zone. Costs one prediction, refunded if the setup ends without becoming enterable."""
+    __tablename__ = 'entry_watches'
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    review_id = Column(Integer, ForeignKey('prediction_reviews.id', ondelete='CASCADE'), nullable=False, index=True)
+    symbol = Column(String(16), nullable=False)
+    side = Column(String(4), nullable=False)
+    entry_price = Column(Float, nullable=False)
+    stop_loss = Column(Float, nullable=False)
+    take_profit = Column(Float, nullable=False)
+    zone_low = Column(Float, nullable=False)
+    zone_high = Column(Float, nullable=False)
+    status = Column(String(16), default='watching', nullable=False, index=True)
+    status_reason = Column(String(255), nullable=True)
+    charged = Column(Boolean, default=True, nullable=False)
+    last_price = Column(Float, nullable=True)
+    last_checked_at = Column(DateTime, nullable=True)
+    notified_at = Column(DateTime, nullable=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        Index('ix_entry_watches_user_status', 'user_id', 'status'),
+    )
+
+
 class AdminLog(Base):
     __tablename__ = 'admin_logs'
     id = Column(Integer, primary_key=True)
@@ -662,6 +713,7 @@ class WalletPosition(Base):
     reward_amount = Column(Float, nullable=False)
     risk_pct = Column(Float, nullable=True)
     balance_at_entry = Column(Float, nullable=True)
+    levels_source = Column(String(8), nullable=True)  # 'ai' (our lot/SL/TP) or 'own'
     status = Column(String(16), nullable=False, default='open', index=True)
     close_reason = Column(String(128), nullable=True)
     pnl = Column(Float, nullable=True)

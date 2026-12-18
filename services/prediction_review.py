@@ -556,7 +556,7 @@ def list_reviews(
         db.close()
 
 
-def bulk_retrain_reviews(
+def select_reviews_for_retrain(
     *,
     review_ids: list[int] | None = None,
     use_all: bool = False,
@@ -564,79 +564,47 @@ def bulk_retrain_reviews(
     symbol: str | None = None,
     conflicts_only: bool = False,
     correct_only: bool = False,
-    promote: bool = True,
 ) -> dict:
-    """Trigger meta-model MANUAL retrain for selected review symbols."""
-    from services.nightly_retrain import run_retrain
-
+    """Pick the reviews (and their pairs) a bulk retrain covers."""
     if use_all:
-        reviews_data = list_reviews(
+        ids = [r["id"] for r in list_reviews(
             status=status,
             symbol=symbol,
             conflicts_only=conflicts_only,
             correct_only=correct_only,
             limit=500,
-        )
-        ids = [r["id"] for r in reviews_data]
+        )]
     elif review_ids:
         ids = list(review_ids)
     else:
-        return {"error": "Provide review_ids or use_all=true"}
-
+        return {"error": "Select reviews or tick 'use all'"}
     if not ids:
         return {"error": "No reviews matched your filters"}
 
     db = SessionLocal()
     try:
         rows = db.query(PredictionReview).filter(PredictionReview.id.in_(ids)).all()
-        row_by_id = {r.id: r for r in rows}
     finally:
         db.close()
-
-    by_symbol: dict[str, list[int]] = {}
-    for rid in ids:
-        row = row_by_id.get(rid)
-        if not row:
-            continue
-        sym = row.symbol.upper()
-        by_symbol.setdefault(sym, []).append(rid)
-
-    symbol_results = []
-    errors = []
-    pairs = sorted(by_symbol.keys())
-    try:
-        batch = run_retrain(run_type="MANUAL", pairs=pairs)
-    except Exception as exc:
-        return {"error": str(exc)}
-
-    for sym, sym_ids in by_symbol.items():
-        try:
-            if batch.get("status") == "FAILED":
-                errors.append(f"{sym}: {batch.get('error') or 'retrain failed'}")
-                continue
-            for rid in sym_ids:
-                set_review_status(rid, "retrain_done")
-            symbol_results.append({
-                "symbol": sym,
-                "review_ids": sym_ids,
-                "count": len(sym_ids),
-                "promoted": int(batch.get("models_promoted") or 0) > 0,
-                "metrics": batch,
-                "data_source": "scheduled_meta",
-            })
-        except Exception as exc:
-            log.exception("Bulk retrain failed for %s", sym)
-            errors.append(f"{sym}: {exc}")
-
-    if not symbol_results:
-        return {"error": "; ".join(errors) or "Retrain failed"}
-
+    if not rows:
+        return {"error": "No reviews matched your filters"}
     return {
-        "message": f"Retrained {len(symbol_results)} symbol(s) from {len(ids)} review(s)",
-        "reviews_processed": len(ids),
-        "symbols": symbol_results,
-        "errors": errors,
+        "review_ids": [r.id for r in rows],
+        "symbols": sorted({r.symbol.upper() for r in rows}),
     }
+
+
+def mark_reviews_after_retrain(review_ids: list[int], result: dict) -> int:
+    """After a retrain run: mark its reviews done only when a model was trained.
+
+    A skipped run (not enough data) leaves the reviews as they were, so they stay
+    in the "evaluated" list and can be retrained later.
+    """
+    if result.get("status") not in ("COMPLETED", "COMPLETED_WITH_ERRORS"):
+        return 0
+    if not int(result.get("models_created") or 0):
+        return 0
+    return sum(1 for rid in review_ids if set_review_status(rid, "retrain_done"))
 
 
 def set_review_status(review_id: int, status: str) -> bool:

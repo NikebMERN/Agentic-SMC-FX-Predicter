@@ -107,3 +107,15 @@ def admin_token(client) -> str:
     )
     assert res.status_code == 200, res.get_json()
     return res.get_json()["token"]
+
+
+@pytest.fixture(autouse=True)
+def _no_real_email(monkeypatch):
+    """Never send real email from tests, even when .env has SMTP settings: the mailer
+    reports "not sent", so development mode hands codes back as dev_code."""
+    from utils import mailer
+    monkeypatch.setattr(mailer, "send_email", lambda *a, **k: False)
+    # Every test request comes from 127.0.0.1: don't let the per-network trial cap
+    # leak between tests (tests of the cap set it themselves).
+    import services.email_verification as ev
+    monkeypatch.setattr(ev, "TRIAL_MAX_PER_IP", 10_000)

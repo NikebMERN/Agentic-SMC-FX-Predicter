@@ -14,6 +14,9 @@ export function AuthProvider({ children }) {
     api("/me")
       .then(setProfile)
       .catch(() => setProfile(null));
+    const reload = () => api("/me").then(setProfile).catch(() => {});
+    window.addEventListener("smartflow:quota", reload);
+    return () => window.removeEventListener("smartflow:quota", reload);
   }, [token]);
 
   const value = useMemo(

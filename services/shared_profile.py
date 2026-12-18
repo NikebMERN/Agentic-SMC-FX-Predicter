@@ -162,7 +162,13 @@ PREFERENCE_DEFAULTS = {
     "pair_sort": "tradeable",
     "web_signals_to_telegram": True,
     "ready_alerts": True,
+    # Which AI model scores the user's analyses: "latest" (current champion for each
+    # pair/timeframe/style), "rules" (rule engine only) or "pinned" (model_pins below).
+    "model_mode": "latest",
+    "model_pins": {},                  # {"EURUSD|5min|intraday": model_version_id}
 }
+
+MODEL_MODES = ("latest", "rules", "pinned")
 
 
 def _validate_preferences(raw: dict) -> dict:
@@ -214,7 +220,42 @@ def _validate_preferences(raw: dict) -> dict:
     for key in ("web_signals_to_telegram", "ready_alerts"):
         if key in raw:
             out[key] = bool(raw[key])
+    if "model_mode" in raw:
+        if raw["model_mode"] not in MODEL_MODES:
+            raise ValueError("Model must be latest, rules or pinned")
+        out["model_mode"] = raw["model_mode"]
+    if "model_pins" in raw:
+        out["model_pins"] = _validate_model_pins(raw["model_pins"])
     return out
+
+
+def _validate_model_pins(raw) -> dict:
+    """{group key: version id}; every id must be a trained model of that pair/timeframe/style."""
+    from db.models import ModelVersion
+    if not isinstance(raw, dict):
+        raise ValueError("model_pins must be an object")
+    if len(raw) > 200:
+        raise ValueError("Too many model choices")
+    pins = {}
+    for key, vid in raw.items():
+        if vid in (None, "", "latest"):
+            continue
+        try:
+            vid = int(vid)
+        except (TypeError, ValueError):
+            raise ValueError("Model choice must be a model id") from None
+        pins[str(key)] = vid
+    if pins:
+        db = SessionLocal()
+        try:
+            rows = {r.id: r for r in db.query(ModelVersion).filter(ModelVersion.id.in_(list(pins.values()))).all()}
+        finally:
+            db.close()
+        for key, vid in pins.items():
+            row = rows.get(vid)
+            if not row or f"{row.symbol}|{row.interval}|{row.trading_style}" != key:
+                raise ValueError(f"Model #{vid} is not a model for {key.replace('|', ' ')}")
+    return pins
 
 
 def get_preferences(user_id: int) -> dict:

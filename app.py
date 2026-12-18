@@ -8,7 +8,7 @@ import uuid
 from flask import Flask, request, jsonify, Response, stream_with_context, g  # type: ignore
 from flask_cors import CORS  # type: ignore
 from flask_limiter import Limiter  # type: ignore
-from flask_limiter.util import get_remote_address  # type: ignore
+from utils.client_ip import client_ip
 
 from engine.data import normalize_symbol, validate_interval, supported_intervals
 from engine.pipeline import predict_symbol
@@ -50,7 +50,7 @@ if CORS_ORIGINS == ["*"]:
 # Brute-force protection. In-memory storage is right for the single-process
 # deployment; point it at Redis when scaling out.
 limiter = Limiter(
-    get_remote_address,
+    client_ip,
     app=app,
     default_limits=["200 per minute"],
     storage_uri=RATELIMIT_STORAGE_URI,
@@ -150,21 +150,86 @@ def register():
     username, email, password = data.get("username"), data.get("email"), data.get("password")
     if not username or not email or not password:
         return jsonify({"error": "All fields are required"}), 400
+    username, email = str(username).strip(), str(email).strip().lower()
+    import re
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", email) or len(email) > 120:
+        return jsonify({"error": "Enter a valid email address"}), 400
+    if not re.fullmatch(r"[\w.\-]{3,40}", username):
+        return jsonify({"error": "Username must be 3-40 letters, numbers, dots, dashes or underscores"}), 400
     policy_error = validate_password(password)
     if policy_error:
         return jsonify({"error": policy_error}), 400
-    user = register_user(username=username, email=email, password=password)
+    from services import email_verification as ev
+    if ev.is_disposable(email):
+        return jsonify({"error": "Temporary email addresses are not accepted. Use your real email."}), 400
+    if ev.email_in_use(email):
+        return jsonify({"error": "An account already exists for this email. Sign in or reset your password."}), 400
+    needs_code = ev.verification_required()
+    from utils import mailer
+    if needs_code and not mailer.is_configured() and not IS_DEVELOPMENT:
+        log.error("Sign-up refused: email verification is on but SMTP_* is not configured.")
+        return jsonify({"error": "Sign-up is temporarily unavailable (email service not configured). Try again later."}), 503
+    user = register_user(
+        username=username, email=email, password=password,
+        ip_hash=ev.fingerprint(client_ip()),
+        device_hash=ev.fingerprint(str(data.get("device_id") or "")[:128] or None),
+        verified=not needs_code,
+    )
     if not user:
         return jsonify({"error": "Username or email already exists"}), 400
-    return jsonify({
-        "message": (
-            f"Registration complete — you have {DEFAULT_SIGNALS_QUOTA} free trial "
-            "predictions (web + Telegram when linked)."
-        ),
-        "status": "active",
-        "signals_remaining": DEFAULT_SIGNALS_QUOTA,
-        "user_id": user.id,
-    }), 201
+    if not needs_code:
+        return jsonify({
+            "message": "Registration complete." + (
+                f" You have {user.signals_remaining} free trial predictions." if user.signals_remaining else
+                " A free trial was already used on this device or network, so this account starts with 0 predictions."
+            ),
+            "status": "active", "needs_verification": False,
+            "signals_remaining": user.signals_remaining, "user_id": user.id,
+        }), 201
+    code, sent, _ = ev.issue_code(user.id)
+    body = {
+        "message": f"Account created. We emailed a 6-digit code to {email}: enter it to activate your account and free trial.",
+        "status": "unverified", "needs_verification": True, "email": email,
+        "signals_remaining": 0, "user_id": user.id,
+    }
+    if not sent and IS_DEVELOPMENT:
+        body["dev_code"] = code  # no SMTP locally: keep the flow testable
+        body["message"] = "SMTP not configured (development mode): use the code shown."
+    return jsonify(body), 201
+
+
+@app.route("/verify-email", methods=["POST"])
+@limiter.limit("10 per minute")
+def verify_email_route():
+    data = request.get_json(silent=True) or {}
+    email, code = str(data.get("email") or "").strip(), str(data.get("code") or "").strip()
+    if not email or not code:
+        return jsonify({"error": "Email and code are required"}), 400
+    from services.email_verification import verify
+    ok, message, info = verify(email, code)
+    if not ok:
+        return jsonify({"error": message}), 400
+    return jsonify({"message": message, **(info or {})})
+
+
+@app.route("/resend-verification", methods=["POST"])
+@limiter.limit("3 per minute")
+def resend_verification_route():
+    data = request.get_json(silent=True) or {}
+    email = str(data.get("email") or "").strip()
+    if not email:
+        return jsonify({"error": "Email is required"}), 400
+    from services.email_verification import resend
+    code, sent, error = resend(email)
+    if error and "wait" in error:
+        return jsonify({"error": error}), 429
+    body = {"message": "If that account needs verifying, a new code has been sent."}
+    if code and not sent:
+        if IS_DEVELOPMENT:
+            body.update({"dev_code": code, "message": "SMTP not configured (development mode): use the code shown."})
+        else:
+            return jsonify({"error": "The email service is not available right now. Try again later."}), 503
+    return jsonify(body)
 
 @app.route("/login", methods=["POST"])
 @limiter.limit("10 per minute")
@@ -180,6 +245,11 @@ def login():
         payload, err = result, None
     if err == "account_suspended":
         return jsonify({"error": "Account suspended.", "status": "banned"}), 403
+    if err == "email_unverified":
+        return jsonify({
+            "error": "Confirm your email first: enter the 6-digit code we sent you.",
+            "status": "unverified", "email": email.strip().lower(),
+        }), 403
     if not payload:
         return jsonify({"error": "Invalid credentials"}), 401
     user = payload["user"]
@@ -601,6 +671,7 @@ def me(user_id):
         "signals_remaining": user.signals_remaining,
         "role": user.role,
         "risk_disclosure_accepted": bool(getattr(user, "risk_disclosure_accepted_at", None)),
+        "email_verified": bool(getattr(user, "email_verified_at", None)) or user.role == "admin",
         "disclaimer": DISCLAIMER,
     })
 
@@ -620,6 +691,7 @@ def submit_review_feedback(user_id, review_id):
         account_type=data.get("account_type"),
         execution_delay_ms=data.get("execution_delay_ms"),
         manual_notes=data.get("manual_notes"),
+        entry=data.get("entry"),
     )
     if not ok:
         code = 404 if "not found" in msg.lower() else 409 if "already" in msg.lower() else 400
@@ -665,6 +737,18 @@ def my_performance(user_id):
     return jsonify(user_performance(user_id, days=days, entered_only=entered_only))
 
 
+@app.route("/my/performance/trades", methods=["GET"])
+@token_required
+def my_trade_performance(user_id):
+    """Results of the trades the user took (paper wallet): $ and R, balance curve, breakdowns."""
+    from services.user_performance import trade_performance
+    try:
+        days = max(1, min(int(request.args.get("days", 90)), 365))
+    except ValueError:
+        return jsonify({"error": "days must be a number"}), 400
+    return jsonify(trade_performance(user_id, days=days))
+
+
 @app.route("/my/reviews/<int:review_id>/candles", methods=["GET"])
 @token_required
 def my_review_candles(user_id, review_id):
@@ -705,6 +789,23 @@ def mark_all_user_notifications_read(user_id):
     return jsonify({"message": f"Marked {updated} as read", "unread_count": unread_count(user_id)})
 
 
+@app.route("/my/confirmations", methods=["GET"])
+@token_required
+def list_my_confirmations(user_id):
+    from services.confirmation_monitor import list_watches
+    from services.telegram_link import get_chat_id
+    return jsonify({"watches": list_watches(user_id), "telegram_linked": bool(get_chat_id(user_id))})
+
+
+@app.route("/my/confirmations/<int:watch_id>/cancel", methods=["POST"])
+@token_required
+def cancel_my_confirmation(user_id, watch_id):
+    from services.confirmation_monitor import cancel_watch
+    if not cancel_watch(user_id, watch_id):
+        return jsonify({"error": "This setup is not being watched"}), 404
+    return jsonify({"message": "Stopped watching"})
+
+
 @app.route("/my/confirmations/<int:watch_id>", methods=["GET"])
 @approved_user_required
 def get_confirmation_watch(user_id, watch_id):
@@ -741,6 +842,20 @@ def analyze_confirmation_watch(user_id, watch_id):
         code = 404 if "not found" in msg.lower() else 429 if "quota" in msg.lower() else 400
         return jsonify({"error": msg}), code
     return jsonify({"message": msg, **data})
+
+
+@app.route("/my/models", methods=["GET"])
+@token_required
+def my_models(user_id):
+    """Every AI model the platform has trained, for the Settings model picker."""
+    from services.ml_service import list_models_for_users
+    from services.shared_profile import get_preferences
+    prefs = get_preferences(user_id)
+    return jsonify({
+        "groups": list_models_for_users(),
+        "model_mode": prefs.get("model_mode", "latest"),
+        "model_pins": prefs.get("model_pins") or {},
+    })
 
 
 @app.route("/my/preferences", methods=["GET", "PUT"])
@@ -802,9 +917,23 @@ def my_wallet(user_id):
 @app.route("/my/wallet/<int:prediction_id>/enter", methods=["POST"])
 @approved_user_required
 def my_wallet_enter(user_id, prediction_id):
-    from services.paper_wallet import open_position
-    pos, msg = open_position(user_id, prediction_id)
+    from services.paper_wallet import EntryError, open_position
+    try:
+        pos, msg = open_position(user_id, prediction_id, request.get_json(silent=True) or None)
+    except EntryError as exc:
+        return jsonify({"error": str(exc)}), 400
     return jsonify({"position": pos, "message": msg}), (200 if pos else 400)
+
+
+@app.route("/my/reviews/<int:review_id>/entry-plan", methods=["GET"])
+@approved_user_required
+def my_entry_plan(user_id, review_id):
+    """For the "I entered" form: the signal's levels and our lot for the user's balance."""
+    from services.paper_wallet import entry_plan
+    plan = entry_plan(user_id, review_id)
+    if plan is None:
+        return jsonify({"error": "Signal not found"}), 404
+    return jsonify(plan)
 
 
 @app.route("/my/trading-profile", methods=["GET", "PUT"])
@@ -1327,16 +1456,29 @@ def predict_stream(user_id, account_id):
 @app.route("/api/alerts/rules", methods=["GET"])
 @token_required
 def list_alert_rules(user_id):
-    from services.alert_scanner import list_rules
-    return jsonify({"rules": list_rules(user_id)})
+    from services.alert_scanner import DIRECTIONS, list_rules
+    from services.shared_profile import get_preferences
+    from services.telegram_link import get_chat_id
+    from services.user_access import remaining_quota
+    return jsonify({
+        "rules": list_rules(user_id),
+        "telegram_linked": bool(get_chat_id(user_id)),
+        "trading_style": get_preferences(user_id).get("trading_style") or "intraday",
+        "signals_remaining": remaining_quota(user_id),
+        "directions": list(DIRECTIONS),
+    })
 
 
 @app.route("/api/alerts/rules", methods=["POST"])
 @token_required
 def create_alert_rule(user_id):
     data = request.get_json(silent=True) or {}
-    from services.alert_scanner import create_rule
-    row = create_rule(user_id, data)
+    from services.alert_scanner import RuleError, create_rule
+    data.pop("telegram_chat_id", None)  # alerts go to the user's own linked chat
+    try:
+        row = create_rule(user_id, data)
+    except RuleError as exc:
+        return jsonify({"error": str(exc)}), 400
     if not row:
         return jsonify({"error": "Failed to create rule"}), 500
     return jsonify({"id": row.id, "message": "Rule created"}), 201
@@ -1346,8 +1488,13 @@ def create_alert_rule(user_id):
 @token_required
 def update_alert_rule(user_id, rule_id):
     data = request.get_json(silent=True) or {}
-    from services.alert_scanner import update_rule
-    if not update_rule(rule_id, user_id, data):
+    from services.alert_scanner import RuleError, update_rule
+    data.pop("telegram_chat_id", None)
+    try:
+        ok = update_rule(rule_id, user_id, data)
+    except RuleError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if not ok:
         return jsonify({"error": "Rule not found"}), 404
     return jsonify({"message": "Updated"})
 
@@ -1359,6 +1506,71 @@ def delete_alert_rule(user_id, rule_id):
     if not delete_rule(rule_id, user_id):
         return jsonify({"error": "Rule not found"}), 404
     return jsonify({"message": "Deleted"})
+
+
+@app.route("/api/entry-watches", methods=["GET"])
+@approved_user_required
+def entry_watches_list(user_id):
+    """Your entry watches, plus your live BUY/SELL signals you can watch."""
+    from services.entry_watch import candidates, list_watches
+    from services.telegram_link import get_chat_id
+    from services.user_access import remaining_quota
+    return jsonify({"watches": list_watches(user_id), "candidates": candidates(user_id),
+                    "telegram_linked": bool(get_chat_id(user_id)),
+                    "signals_remaining": remaining_quota(user_id)})
+
+
+@app.route("/api/entry-watches", methods=["POST"])
+@approved_user_required
+@limiter.limit("20 per minute")
+def entry_watches_create(user_id):
+    """Watch a signal until price reaches its entry zone (uses 1 prediction)."""
+    from services.entry_watch import WatchError, create_watch
+    from services.user_access import remaining_quota
+    try:
+        review_id = int((request.get_json(silent=True) or {}).get("review_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "review_id is required"}), 400
+    try:
+        watch = create_watch(user_id, review_id)
+    except WatchError as exc:
+        return jsonify({"error": str(exc)}), exc.status
+    return jsonify({"watch": watch, "signals_remaining": remaining_quota(user_id)}), 201
+
+
+@app.route("/api/entry-watches/<int:watch_id>", methods=["DELETE"])
+@approved_user_required
+def entry_watches_cancel(user_id, watch_id):
+    """Stop watching (prediction refunded if it had not fired)."""
+    from services.entry_watch import cancel_watch
+    from services.user_access import remaining_quota
+    out = cancel_watch(user_id, watch_id)
+    if out is None:
+        return jsonify({"error": "Watch not found"}), 404
+    if out is False:
+        return jsonify({"error": "This watch already finished"}), 409
+    return jsonify({"ok": True, "signals_remaining": remaining_quota(user_id)})
+
+
+@app.route("/api/alerts/rules/<int:rule_id>/check", methods=["POST"])
+@token_required
+def check_alert_rule(user_id, rule_id):
+    """Analyze the rule's pairs now (one prediction each) and say whether each would alert."""
+    from services.alert_scanner import QuotaError, preview_rule
+    try:
+        out = preview_rule(rule_id, user_id)
+    except QuotaError as exc:
+        return jsonify({"error": str(exc)}), 429
+    if out is None:
+        return jsonify({"error": "Rule not found"}), 404
+    return jsonify(out)
+
+
+@app.route("/api/alerts/events", methods=["GET"])
+@token_required
+def list_alert_events(user_id):
+    from services.alert_scanner import list_events
+    return jsonify({"events": list_events(user_id)})
 
 
 @app.route("/api/alerts/telegram/connect", methods=["POST"])

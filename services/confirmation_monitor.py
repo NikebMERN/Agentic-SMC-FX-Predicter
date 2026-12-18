@@ -1,5 +1,10 @@
 # services/confirmation_monitor.py
-"""Watch WAIT_FOR_CONFIRMATION setups and notify users when they confirm."""
+"""Watch WAIT_FOR_CONFIRMATION setups and notify users when they confirm.
+
+Predictions (quota): the re-checks are free (they follow an analysis the user already
+paid for); the READY TO ENTER signal costs one prediction when it fires. Users with no
+predictions left are not re-checked until they get more (the watch keeps its expiry).
+"""
 from __future__ import annotations
 
 import json
@@ -95,14 +100,44 @@ def maybe_create_watch(*, user_id: int | None, review, result: dict) -> Confirma
         _, horizon_hours = parse_horizon(result.get("trading_style") or review.horizon)
         now = datetime.utcnow()
         expires = now + timedelta(hours=max(WATCH_TTL_HOURS, horizon_hours * 2))
+        symbol = str(result.get("symbol", review.symbol)).upper()
+        interval = result.get("interval") or review.interval or "60min"
+        style = result.get("trading_style") or review.trading_style or "intraday"
+        strategy = result.get("strategy") or review.strategy_mode or "both"
+
+        # Same pair/timeframe/style already watched for this user: refresh that watch
+        # instead of adding another, so one confirmation sends one message.
+        same = (
+            db.query(ConfirmationWatch)
+            .filter(
+                ConfirmationWatch.user_id == user_id,
+                ConfirmationWatch.status == "watching",
+                ConfirmationWatch.symbol == symbol,
+                ConfirmationWatch.interval == interval,
+                ConfirmationWatch.trading_style == style,
+                ConfirmationWatch.strategy_mode == strategy,
+            )
+            .order_by(ConfirmationWatch.id.desc())
+            .first()
+        )
+        if same:
+            same.source_review_id = review.id
+            same.wait_reason = extract_wait_reason(decision)
+            same.params_json = json.dumps(_predict_params(result))
+            same.expires_at = max(same.expires_at or expires, expires)
+            same.updated_at = now
+            db.commit()
+            db.refresh(same)
+            log.info("Confirmation watch #%s refreshed by review #%s", same.id, review.id)
+            return same
         row = ConfirmationWatch(
             user_id=user_id,
             source_review_id=review.id,
-            symbol=str(result.get("symbol", review.symbol)).upper(),
-            interval=result.get("interval") or review.interval or "60min",
+            symbol=symbol,
+            interval=interval,
             horizon=review.horizon or "intraday",
-            strategy_mode=result.get("strategy") or review.strategy_mode or "both",
-            trading_style=result.get("trading_style") or review.trading_style or "intraday",
+            strategy_mode=strategy,
+            trading_style=style,
             params_json=json.dumps(_predict_params(result)),
             status="watching",
             wait_reason=extract_wait_reason(decision),
@@ -229,6 +264,7 @@ def _run_predict(row: ConfirmationWatch) -> dict:
         strategy_mode=params.get("strategy_mode", row.strategy_mode or "both"),
         mtf=bool(mtf) if mtf is not None else None,
         trading_style=params.get("trading_style", row.trading_style or "intraday"),
+        user_id=row.user_id,
     )
 
 
@@ -238,10 +274,12 @@ def _confirmation_payload(row: ConfirmationWatch, result: dict) -> dict:
     summary = result.get("analysis_summary") or {}
     lot_size = calculator.get("lot_size")
     contract_size = calculator.get("contract_size")
+    action = row.confirmed_action or decision.get("action")
     return {
         "watch_id": row.id,
         "symbol": row.symbol,
-        "direction": row.confirmed_action or decision.get("action"),
+        "direction": "BUY" if action in ("BUY_BIAS", "BUY") else "SELL" if action in ("SELL_BIAS", "SELL") else action,
+        "action": action,
         "entry": decision.get("entry"),
         "stop_loss": decision.get("stop_loss") or decision.get("invalidation_price"),
         "take_profit": decision.get("take_profit") or decision.get("target_liquidity"),
@@ -314,6 +352,18 @@ def scan_watches(*, force: bool = False) -> int:
         db.close()
 
     notified = 0
+    analyses: dict[tuple, dict] = {}  # watches on the same chart share one analysis per scan
+
+    def analyze(row: ConfirmationWatch) -> dict:
+        from services.ml_service import model_choice_for
+        params = _load_params(row)
+        choice = model_choice_for(row.user_id, row.symbol, params.get("interval") or row.interval,
+                                  params.get("trading_style") or row.trading_style or "intraday")
+        key = (row.symbol, json.dumps(params, sort_keys=True), choice)
+        if key not in analyses:
+            analyses[key] = _run_predict(row)
+        return analyses[key]
+
     for watch_id in watch_ids:
         db = SessionLocal()
         try:
@@ -327,12 +377,20 @@ def scan_watches(*, force: bool = False) -> int:
                 continue
             if not force and row.last_checked_at and (now - row.last_checked_at) < min_gap:
                 continue
+            from services.user_access import decrement_quota, remaining_quota
+            if remaining_quota(row.user_id) <= 0:
+                continue  # paused until the user has predictions again
 
-            result = _run_predict(row)
+            result = analyze(row)
             row.last_checked_at = now
             decision = result.get("decision") or {}
             action = decision.get("action")
             if is_trade_action(action):
+                ok, _ = decrement_quota(row.user_id)  # the READY TO ENTER signal is a prediction
+                if not ok:
+                    row.updated_at = now
+                    db.commit()
+                    continue
                 _mark_confirmed(row, result)
                 from services.notification_queue import enqueue_event_in_session, process_pending
                 enqueue_event_in_session(
@@ -462,5 +520,54 @@ def analyze_fresh(user_id: int, watch_id: int) -> tuple[bool, str, dict | None]:
         increment_quota(user_id)
         log.exception("analyze_fresh failed for watch %s", watch_id)
         return False, str(exc), None
+    finally:
+        db.close()
+
+
+def list_watches(user_id: int, limit: int = 30) -> list[dict]:
+    """The user's waiting setups (newest first) with their current state; no snapshots."""
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(ConfirmationWatch)
+            .filter(ConfirmationWatch.user_id == user_id)
+            .order_by(ConfirmationWatch.id.desc())
+            .limit(limit)
+            .all()
+        )
+        now = datetime.utcnow()
+        out = []
+        for row in rows:
+            status = row.status
+            if status == "watching" and row.expires_at and row.expires_at <= now:
+                status = "expired"
+            out.append({
+                "id": row.id, "status": status, "symbol": row.symbol, "interval": row.interval,
+                "trading_style": row.trading_style, "wait_reason": row.wait_reason,
+                "confirmed_action": row.confirmed_action, "confirmation_reason": row.confirmation_reason,
+                "notified_at": row.notified_at.isoformat() if row.notified_at else None,
+                "last_checked_at": row.last_checked_at.isoformat() if row.last_checked_at else None,
+                "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            })
+        return out
+    finally:
+        db.close()
+
+
+def cancel_watch(user_id: int, watch_id: int) -> bool:
+    db = SessionLocal()
+    try:
+        row = (
+            db.query(ConfirmationWatch)
+            .filter(ConfirmationWatch.id == watch_id, ConfirmationWatch.user_id == user_id)
+            .first()
+        )
+        if not row or row.status != "watching":
+            return False
+        row.status = "cancelled"
+        row.updated_at = datetime.utcnow()
+        db.commit()
+        return True
     finally:
         db.close()
