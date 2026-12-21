@@ -1978,6 +1978,16 @@ def ml_training_autopilot(admin_id):
     return jsonify({"message": "Training settings saved", **config})
 
 
+@admin_bp.route("/admin/api/ml/training-defaults", methods=["POST"])
+@admin_required
+def ml_training_defaults(admin_id):
+    """Put every training setting back to the recommended values."""
+    from services import training_autopilot
+    training_autopilot.reset_to_defaults()
+    log_admin_action(admin_id, "reset_training_defaults", "settings", None, {})
+    return jsonify({"message": "Training settings are back to the recommended defaults."})
+
+
 @admin_bp.route("/admin/api/ml/training-check", methods=["POST"])
 @admin_required
 def ml_training_check(admin_id):

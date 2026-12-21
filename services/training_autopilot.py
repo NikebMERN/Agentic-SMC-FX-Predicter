@@ -79,6 +79,16 @@ def configure(data: dict) -> dict:
     return get_config()
 
 
+def reset_to_defaults() -> None:
+    """The recommended training setup: mode, timing, collected pairs and minimums."""
+    from services import training_collector
+    from services.nightly_retrain import DEFAULT_REQUIREMENTS
+    configure({"mode": AUTOMATIC, "retrain_every": DEFAULT_RETRAIN_EVERY, "max_days": DEFAULT_MAX_DAYS})
+    training_collector.configure(enabled=True, pairs=list(training_collector.DEFAULT_PAIRS))
+    for key, value in DEFAULT_REQUIREMENTS.items():
+        settings.set(key, str(value))
+
+
 # ---------------------------------------------------------------- the check
 
 def run_cycle() -> dict | None:
@@ -313,7 +323,7 @@ def _collection_note() -> str | None:
     if run.get("paused"):
         return f"Not collecting right now: {run['paused']}."
     if run.get("failed") and not run.get("checked"):
-        return "The last collection failed for every pair. Check the price feed under Operations."
+        return "The last collection failed for every pair it checked. Check the price feed under Operations."
     return None
 
 
@@ -329,7 +339,6 @@ def status(readiness: dict, now: datetime | None = None) -> dict:
 
     return {
         **cfg,
-        "defaults": {"retrain_every": DEFAULT_RETRAIN_EVERY, "max_days": DEFAULT_MAX_DAYS},
         "limits": {"retrain_every": RETRAIN_EVERY_RANGE, "max_days": MAX_DAYS_RANGE},
         "check_minutes": CHECK_MINUTES,
         "check": {**check, "last": iso(check["last"])},

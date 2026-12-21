@@ -110,6 +110,30 @@ def test_one_setup_per_pair_but_a_signal_beats_a_vetoed_one(collector):
     assert tc.collect(OPEN)["recorded"] == 1
 
 
+def test_pairs_are_checked_in_groups_in_turn(collector, monkeypatch):
+    seen = []
+
+    def predict(symbol, **kw):
+        seen.append(symbol)
+        if symbol == "USDJPY":
+            raise RuntimeError("no data")  # a failing pair uses its turn, it must not block the rest
+        return _result(symbol, valid=False)
+
+    monkeypatch.setattr("engine.pipeline.predict_symbol", predict)
+    tc.configure(pairs=list(tc.DEFAULT_PAIRS))
+    assert len(tc.get_pairs()) == tc.MAX_PAIRS == 20
+    for _ in range(4):
+        out = tc.collect(OPEN)
+        assert out["checked"] + out["failed"] == tc.PAIRS_PER_CHECK
+    assert seen == list(tc.DEFAULT_PAIRS)  # every pair once, best first
+    tc.collect(OPEN)
+    assert seen[20:] == list(tc.DEFAULT_PAIRS[:5])
+    tc.configure(pairs=["EURUSD", "XAUUSD"])  # the remembered pair is gone, or fewer than a group
+    seen.clear()
+    tc.collect(OPEN)
+    assert sorted(seen) == ["EURUSD", "XAUUSD"]
+
+
 @pytest.mark.parametrize("bad", [
     _result(valid=False),
     _result(action="NO_TRADE", entry=None),

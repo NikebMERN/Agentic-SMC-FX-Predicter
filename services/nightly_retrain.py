@@ -31,6 +31,15 @@ LOCK_KEY = "smc:nightly_retrain"
 from ml.train_model import MIN_SAMPLES as TRAIN_WINDOW_MIN_RECORDS  # noqa: E402
 TEST_WINDOW_MIN_RECORDS = 3
 LOCK_TTL = 3600
+# Minimums a retrain needs (settings key -> default)
+DEFAULT_REQUIREMENTS = {
+    "ml_min_training_records": 100,
+    "ml_min_training_markets": 2,
+    "ml_min_training_styles": 1,
+    "ml_min_group_records": TRAIN_WINDOW_MIN_RECORDS,
+    "walk_forward_train_days": 45,
+    "walk_forward_test_days": 7,
+}
 
 
 # One retrain at a time in this process (the single-service deploy has no Redis);
@@ -95,11 +104,11 @@ def training_requirements() -> dict:
     gate = get_promotion_gate()
     return {
         # whole approved dataset
-        "min_total_records": _int_setting("ml_min_training_records", 100),
-        "min_markets": _int_setting("ml_min_training_markets", 2),
-        "min_styles": _int_setting("ml_min_training_styles", 1),
+        "min_total_records": _int_setting("ml_min_training_records", DEFAULT_REQUIREMENTS["ml_min_training_records"]),
+        "min_markets": _int_setting("ml_min_training_markets", DEFAULT_REQUIREMENTS["ml_min_training_markets"]),
+        "min_styles": _int_setting("ml_min_training_styles", DEFAULT_REQUIREMENTS["ml_min_training_styles"]),
         # one model = one pair + timeframe + trading style
-        "min_group_records": _int_setting("ml_min_group_records", TRAIN_WINDOW_MIN_RECORDS),
+        "min_group_records": _int_setting("ml_min_group_records", DEFAULT_REQUIREMENTS["ml_min_group_records"]),
         # walk-forward: one training window must hold this many, the test window after it 3+
         "min_train_window_records": TRAIN_WINDOW_MIN_RECORDS,
         "min_test_window_records": TEST_WINDOW_MIN_RECORDS,

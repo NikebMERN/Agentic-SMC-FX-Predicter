@@ -14,7 +14,7 @@ export default function TrainingMode({ autopilot, onSaved }) {
   const [days, setDays] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const { mode, check, limits, defaults } = autopilot;
+  const { mode, check, limits } = autopilot;
   const checking = check.state === "running";
 
   useEffect(() => {
@@ -44,7 +44,6 @@ export default function TrainingMode({ autopilot, onSaved }) {
   const save = (body) => send("/ml/training-autopilot", "PUT", body);
 
   const changed = every !== String(autopilot.retrain_every) || days !== String(autopilot.max_days);
-  const isDefault = autopilot.retrain_every === defaults.retrain_every && autopilot.max_days === defaults.max_days;
   const input = "mx-1 w-20 rounded border border-[#30363d] bg-[#0d1117] px-2 py-1 text-sm text-[#e6edf3]";
 
   return (
@@ -91,11 +90,6 @@ export default function TrainingMode({ autopilot, onSaved }) {
               className="rounded bg-[#2f81f7] px-3 py-1 text-xs text-white disabled:opacity-50"
             >
               Save
-            </button>
-          )}
-          {!changed && !isDefault && (
-            <button type="button" disabled={busy} onClick={() => save(defaults)} className="text-xs text-[#58a6ff] hover:underline">
-              Use defaults
             </button>
           )}
         </div>

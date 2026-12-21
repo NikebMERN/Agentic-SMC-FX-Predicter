@@ -1,7 +1,7 @@
 # services/training_collector.py
 """Background collector of training data.
 
-On a schedule it analyzes a few pairs with the default rules and saves the setups it
+On a schedule it analyzes a group of pairs with the default rules and saves the setups it
 finds. The outcome monitor then checks them against real prices like any other
 prediction, and clean ones become training records.
 
@@ -31,8 +31,15 @@ REASON_SIGNAL = "collector"
 REASON_VETOED = "collector_vetoed"
 REASONS = (REASON_SIGNAL, REASON_VETOED)
 
-DEFAULT_PAIRS = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")
-MAX_PAIRS = 10
+# Heavily traded pairs with usually low spreads, best first.
+DEFAULT_PAIRS = (
+    "EURUSD", "GBPUSD", "USDJPY", "XAUUSD", "USDCAD", "USDCHF", "AUDUSD", "EURJPY", "GBPJPY", "NZDUSD",
+    "EURGBP", "AUDJPY", "CADJPY", "EURAUD", "EURCAD", "CHFJPY", "NZDJPY", "EURCHF", "GBPCAD", "GBPAUD",
+)
+MAX_PAIRS = 20
+# Analyzed per check; the next check goes on with the following pairs. Keeps the load on
+# the server (which also serves the website) the same however many pairs are chosen.
+PAIRS_PER_CHECK = 5
 STYLE = "intraday"
 SCAN_MINUTES = 15
 # One setup per pair in this window: setups minutes apart are nearly the same trade, and
@@ -42,6 +49,7 @@ SPACING_HOURS = 4
 _KEY_ENABLED = "training_collector_enabled"
 _KEY_PAIRS = "training_collector_pairs"
 _KEY_LAST_RUN = "training_collector_last_run"
+_KEY_NEXT = "training_collector_next_pair"
 _run_lock = threading.Lock()
 
 
@@ -78,6 +86,14 @@ def configure(*, enabled: bool | None = None, pairs: list[str] | None = None) ->
         settings.set(_KEY_ENABLED, "true" if enabled else "false")
     if clean is not None:
         settings.set(_KEY_PAIRS, ",".join(clean))
+
+
+def _pairs_in_turn() -> list[str]:
+    """All pairs, starting with the one after the last pair of the previous check."""
+    pairs = get_pairs()
+    start = settings.get(_KEY_NEXT)
+    i = pairs.index(start) if start in pairs else 0
+    return pairs[i:] + pairs[:i]
 
 
 def _pause_reason(now: datetime) -> str | None:
@@ -130,7 +146,7 @@ def _classify(result: dict) -> str | None:
 
 
 def collect(now: datetime | None = None) -> dict:
-    """One pass over the chosen pairs. Returns {recorded, checked, paused}."""
+    """Check the next group of pairs. Returns {recorded, checked, paused}."""
     if not _run_lock.acquire(blocking=False):
         return {"recorded": 0, "checked": 0, "paused": "already running"}
     try:
@@ -146,7 +162,10 @@ def _collect(now: datetime) -> dict:
     out = {"recorded": 0, "checked": 0, "failed": 0, "paused": _pause_reason(now)}
     if not out["paused"]:
         disabled = {p.strip().upper() for p in (settings.get("disabled_pairs") or "").split(",") if p.strip()}
-        for symbol in get_pairs():
+        for symbol in _pairs_in_turn():
+            if out["checked"] + out["failed"] >= PAIRS_PER_CHECK:
+                settings.set(_KEY_NEXT, symbol)
+                break
             if symbol in disabled:
                 continue
             recent = _recent_reasons(symbol, now)
@@ -198,5 +217,6 @@ def status() -> dict:
         last_run = json.loads(settings.get(_KEY_LAST_RUN) or "null")
     except ValueError:
         last_run = None
-    return {"enabled": is_enabled(), "pairs": get_pairs(), "max_pairs": MAX_PAIRS, "style": STYLE,
+    return {"enabled": is_enabled(), "pairs": get_pairs(), "max_pairs": MAX_PAIRS,
+            "pairs_per_check": PAIRS_PER_CHECK, "style": STYLE,
             "scan_minutes": SCAN_MINUTES, "spacing_hours": SPACING_HOURS, "last_run": last_run, **counts}

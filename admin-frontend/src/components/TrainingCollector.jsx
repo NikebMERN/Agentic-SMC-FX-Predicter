@@ -14,6 +14,7 @@ export default function TrainingCollector({ collector, onSaved }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const saved = collector.pairs.join(", ");
+  const rounds = Math.ceil(collector.pairs.length / collector.pairs_per_check);
   const changed = pairs !== null && pairs !== saved;
 
   async function save(body) {
@@ -45,12 +46,14 @@ export default function TrainingCollector({ collector, onSaved }) {
         <span className="text-[#8b949e]">Last run: {lastRunText(collector.last_run)}</span>
       </div>
       <p className="mt-1 text-[#8b949e]">
-        Analyzes these pairs every {collector.scan_minutes} minutes ({collector.style}) and saves at most one setup per
-        {" "}pair every {collector.spacing_hours} hours. Uses no predictions and sends nothing to users.
+        Up to {collector.max_pairs} pairs. {collector.pairs_per_check} are checked every {collector.scan_minutes} minutes,
+        {" "}so each pair gets its turn about every {rounds * collector.scan_minutes} minutes ({collector.style}). Saves at
+        {" "}most one setup per pair every {collector.spacing_hours} hours. Uses no predictions and sends nothing to users.
       </p>
       <div className="mt-2 flex flex-wrap items-center gap-2">
-        <input
+        <textarea
           aria-label="Pairs to collect"
+          rows={3}
           value={pairs ?? saved}
           disabled={busy}
           onChange={(e) => setPairs(e.target.value)}

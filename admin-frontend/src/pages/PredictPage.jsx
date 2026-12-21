@@ -74,7 +74,12 @@ export default function PredictPage() {
           )}
         </div>
       )}
-      {result && <pre className="max-h-96 overflow-auto rounded border border-[#30363d] bg-[#0d1117] p-3 text-xs">{JSON.stringify(result, null, 2)}</pre>}
+      {result && (
+        <details>
+          <summary className="cursor-pointer text-xs text-[#58a6ff]">Technical details (raw data)</summary>
+          <pre className="mt-2 max-h-96 overflow-auto rounded border border-[#30363d] bg-[#0d1117] p-3 text-xs">{JSON.stringify(result, null, 2)}</pre>
+        </details>
+      )}
     </div>
   );
 }

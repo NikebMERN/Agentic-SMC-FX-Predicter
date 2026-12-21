@@ -4,17 +4,7 @@ import PageAlerts from "../components/PageAlerts.jsx";
 import { formatAuditDetail } from "../utils/formatters.js";
 
 function formatDetail(raw) {
-  const readable = formatAuditDetail(raw);
-  if (readable) return readable;
-  if (!raw) return "";
-  if (typeof raw === "string") {
-    try {
-      return JSON.stringify(JSON.parse(raw), null, 2);
-    } catch {
-      return raw;
-    }
-  }
-  return JSON.stringify(raw, null, 2);
+  return formatAuditDetail(raw) || "No details";
 }
 
 export default function AuditPage() {
@@ -80,7 +70,7 @@ export default function AuditPage() {
                 {expanded === l.id && l.detail_json && (
                   <tr className="border-t border-[#30363d] bg-[#0d1117]">
                     <td colSpan={7} className="p-3">
-                      <pre className="overflow-auto text-xs text-[#8b949e]">{formatDetail(l.detail_json)}</pre>
+                      <p className="break-words text-xs text-[#8b949e]">{formatDetail(l.detail_json)}</p>
                     </td>
                   </tr>
                 )}

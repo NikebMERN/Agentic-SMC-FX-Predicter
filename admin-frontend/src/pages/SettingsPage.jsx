@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import PasswordField from "../components/PasswordField.jsx";
+import DataView from "../components/DataView.jsx";
 import PairChipList from "../components/PairChipList.jsx";
 import { api } from "../api/client.js";
 import PageAlerts from "../components/PageAlerts.jsx";
@@ -10,11 +11,22 @@ import {
   formatSettingValue,
   isPairListKey,
   parsePairList,
+  readableValue,
+  visibleSettings,
 } from "../utils/formatters.js";
 
 function SettingValue({ settingKey, value }) {
   if (isPairListKey(settingKey)) {
     return <PairChipList value={value} maxHeight="max-h-36" />;
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    /* plain text */
+  }
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    return Object.keys(parsed).length ? <DataView data={parsed} /> : <span>{readableValue(parsed)}</span>;
   }
   return <span className="break-words">{formatSettingValue(settingKey, value)}</span>;
 }
@@ -223,9 +235,13 @@ export default function SettingsPage() {
         <button type="button" onClick={save} className="mt-3 rounded bg-[#2f81f7] px-3 py-1.5 text-sm text-white">Save</button>
       </div>
 
-      {Object.keys(overrides).length > 0 && (
+      {visibleSettings(overrides).length > 0 && (
         <div className="mb-6 rounded-lg border border-[#30363d] bg-[#161b22] p-4">
-          <h2 className="mb-2 font-medium">Database overrides</h2>
+          <h2 className="mb-1 font-medium">Saved settings (read-only)</h2>
+          <p className="mb-2 text-xs text-[#8b949e]">
+            The values the platform is using now. Change training settings in{" "}
+            <Link to="/ml-ops" className="text-[#58a6ff] hover:underline">ML operations</Link>.
+          </p>
           <div className="overflow-x-auto">
             <table className="w-full table-fixed text-sm">
               <colgroup>
@@ -233,7 +249,7 @@ export default function SettingsPage() {
                 <col />
               </colgroup>
               <tbody>
-                {Object.entries(overrides).map(([key, val]) => (
+                {visibleSettings(overrides).map(([key, val]) => (
                   <tr key={key} className="border-t border-[#30363d] first:border-0">
                     <td className="py-3 pr-4 align-top text-[#8b949e]">{formatSettingKey(key)}</td>
                     <td className="py-3 align-top">

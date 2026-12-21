@@ -170,6 +170,23 @@ def test_note_says_why_no_data_arrives():
         tc.configure(enabled=True)
 
 
+def test_set_to_default(client, admin_token):
+    from services import training_collector as tc
+    from services.nightly_retrain import training_requirements
+    h = auth(admin_token)
+    ap.configure({"mode": "manual", "retrain_every": 80, "max_days": 30})
+    tc.configure(enabled=False, pairs=["EURUSD"])
+    settings.set("ml_min_training_records", "40")
+    settings.set("walk_forward_train_days", "20")
+    assert client.post("/admin/api/ml/training-defaults").status_code == 401
+    assert client.post("/admin/api/ml/training-defaults", headers=h).status_code == 200
+    assert ap.get_config() == {"mode": "automatic", "retrain_every": 50, "max_days": 7}
+    assert tc.is_enabled() and tc.get_pairs() == list(tc.DEFAULT_PAIRS)
+    assert set(tc.DEFAULT_PAIRS) <= set(settings.get_supported_pairs())
+    req = training_requirements()
+    assert (req["min_total_records"], req["walk_forward_train_days"]) == (100, 45)
+
+
 def test_admin_api(client, admin_token, monkeypatch):
     h = auth(admin_token)
     url = "/admin/api/ml/training-autopilot"

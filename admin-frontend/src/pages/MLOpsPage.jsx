@@ -14,6 +14,25 @@ function statusLabel(row) {
   return row?.status || "—";
 }
 
+/** matrix = [[losses predicted as loss, as win], [wins predicted as loss, as win]] */
+function ConfusionMatrix({ matrix }) {
+  if (!Array.isArray(matrix) || matrix.length !== 2) {
+    return <p className="text-xs text-[#8b949e]">No prediction breakdown recorded.</p>;
+  }
+  return (
+    <table className="self-start rounded bg-[#0d1117] text-xs">
+      <thead className="text-left text-[#8b949e]">
+        <tr><th className="p-2">Test trades</th><th className="p-2">Model said loss</th><th className="p-2">Model said win</th></tr>
+      </thead>
+      <tbody>
+        {["Lost", "Won"].map((name, i) => (
+          <tr key={name}><td className="p-2 text-[#8b949e]">{name}</td><td className="p-2">{matrix[i][0]}</td><td className="p-2">{matrix[i][1]}</td></tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
 export default function MLOpsPage() {
   const [tab, setTab] = useState("overview");
   const [data, setData] = useState({ versions: [], runs: [], backtests: [], monitoring: null });
@@ -75,6 +94,20 @@ export default function MLOpsPage() {
     } catch (e) { setError(e.message); }
   }
 
+  async function setDefaults() {
+    if (!window.confirm(
+      "Set all training settings to the recommended defaults?\n\n"
+      + "Automatic mode, retrain after 50 new records or 7 days, collection on with the 20 recommended pairs, "
+      + "and the standard minimums. Your records and models are kept."
+    )) return;
+    setNotice(""); setWarning(""); setError("");
+    try {
+      const res = await api("/ml/training-defaults", { method: "POST", body: "{}" });
+      setNotice(res.message);
+      setReadinessKey((k) => k + 1);
+    } catch (e) { setError(e.message); }
+  }
+
   const monitoring = data.monitoring || {};
   const champions = data.versions.filter((item) => statusLabel(item) === "champion").length;
   const driftEntries = Object.entries(monitoring.drift_status || {});
@@ -86,9 +119,14 @@ export default function MLOpsPage() {
           <h1 className="text-xl font-semibold">ML Monitoring</h1>
           <p className="text-sm text-[#8b949e]">Champion/challenger registry, drift PSI, shadow feedback, promotion.</p>
         </div>
-        <button type="button" onClick={retrain} disabled={retraining} className="rounded bg-[#238636] px-4 py-2 text-sm text-white disabled:opacity-50">
-          {retraining ? "Retraining…" : "Retrain now"}
-        </button>
+        <div className="flex gap-2">
+          <button type="button" onClick={setDefaults} className="rounded border border-[#30363d] px-4 py-2 text-sm">
+            Set to default
+          </button>
+          <button type="button" onClick={retrain} disabled={retraining} className="rounded bg-[#238636] px-4 py-2 text-sm text-white disabled:opacity-50">
+            {retraining ? "Retraining…" : "Retrain now"}
+          </button>
+        </div>
       </div>
       <PageAlerts error={error} notice={notice} warning={warning} onClearNotice={() => setNotice("")} onClearWarning={() => setWarning("")} />
       <div className="flex flex-wrap gap-2 border-b border-[#30363d] pb-2">
@@ -208,7 +246,7 @@ export default function MLOpsPage() {
               ].map(([label, value]) => <div key={label}><span className="text-[#8b949e]">{label}: </span>{value}</div>)}
             </div>
             <div className="mt-3 grid gap-4 md:grid-cols-2">
-              <pre className="rounded bg-[#0d1117] p-2 text-xs">Confusion matrix{"\n"}{JSON.stringify(row.confusion_matrix || "—", null, 2)}</pre>
+              <ConfusionMatrix matrix={row.confusion_matrix} />
               <div>{(row.feature_importance || []).slice(0, 10).map((item) => (
                 <div key={item.feature} className="mb-1 flex justify-between text-xs"><span>{item.feature}</span><span>{metric(item.importance, 4)}</span></div>
               ))}</div>

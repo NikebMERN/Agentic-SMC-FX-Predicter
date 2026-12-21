@@ -6,9 +6,85 @@ const SETTING_LABELS = {
   disabled_pairs: "Disabled pairs",
   sl_max_pct: "Max stop-loss distance",
   tp_max_pct: "Max take-profit distance",
+  sl_min_pips: "Minimum stop-loss distance (pips)",
+  ml_mode: "Model used for predictions",
+  ml_blend_rule_weight: "Weight of the rules in confidence",
+  ml_blend_ml_weight: "Weight of the model in confidence",
+  ml_downgrade_no_trade_below: "Model says no trade below",
+  ml_downgrade_wait_below: "Model says wait below",
+  ml_confidence_cap: "Highest confidence allowed",
+  promotion_gate_json: "Quality check for new models",
+  walk_forward_train_days: "Training window (days)",
+  walk_forward_test_days: "Test window (days)",
+  walk_forward_step_days: "Step between windows (days)",
+  ml_min_training_records: "Approved records needed to train",
+  ml_min_training_markets: "Markets needed to train",
+  ml_min_training_styles: "Trading styles needed to train",
+  ml_min_group_records: "Records needed per pair",
+  training_mode: "Training mode",
+  training_retrain_every: "Retrain after new approved records",
+  training_max_days: "Retrain after days",
+  training_collector_enabled: "Collect training data",
+  training_collector_pairs: "Pairs used to collect training data",
+  drift_paused_pairs_json: "Pairs paused after poor results",
+  disabled_pair_sessions_json: "Disabled pair sessions",
 };
 
-const PAIR_LIST_KEYS = new Set(["supported_pairs", "disabled_pairs"]);
+// Bookkeeping the server keeps for itself; what matters of it is shown in ML operations.
+const INTERNAL_SETTINGS = new Set([
+  "training_last_check", "training_scheduler_started", "training_last_trained_records",
+  "training_records_rescored", "training_collector_last_run", "training_collector_next_pair", "pairs_catalog_version",
+  "drift_retrain_queue_json",
+  // Leftover switch: automatic and manual retrains promote through the quality check either way.
+  "model_promotion_enabled",
+]);
+
+export function visibleSettings(overrides) {
+  return Object.entries(overrides || {}).filter(([key]) => !INTERNAL_SETTINGS.has(key));
+}
+
+const PAIR_LIST_KEYS = new Set(["supported_pairs", "disabled_pairs", "training_collector_pairs"]);
+const PERCENT_KEYS = new Set([
+  "min_final_confidence", "ml_blend_rule_weight", "ml_blend_ml_weight",
+  "ml_downgrade_no_trade_below", "ml_downgrade_wait_below", "ml_confidence_cap",
+]);
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
+
+function parseJson(value) {
+  if (typeof value !== "string" || !/^\s*[[{]/.test(value)) return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+/** Any stored value as plain text: no braces, quotes or raw timestamps. */
+export function readableValue(raw) {
+  const value = parseJson(raw);
+  if (value === null || value === undefined || value === "") return "none";
+  if (value === true || value === "true") return "Yes";
+  if (value === false || value === "false") return "No";
+  if (Array.isArray(value)) {
+    if (!value.length) return "none";
+    const nested = value.some((v) => v !== null && typeof v === "object");
+    return value.map(readableValue).join(nested ? "; " : ", ");
+  }
+  if (typeof value === "object") {
+    const parts = Object.entries(value).map(([k, v]) => {
+      const text = readableValue(v);
+      return `${formatSettingKey(k)}: ${v !== null && typeof v === "object" && !Array.isArray(v) ? `(${text})` : text}`;
+    });
+    return parts.length ? parts.join(", ") : "none";
+  }
+  if (typeof value === "number") return String(Number.isInteger(value) ? value : Number(value.toPrecision(6)));
+  if (typeof value === "string" && ISO_DATE.test(value)) {
+    // Server times are UTC and mostly stored without a zone.
+    const date = new Date(/(Z|[+-]\d{2}:?\d{2})$/.test(value) ? value : `${value}Z`);
+    if (!Number.isNaN(date.getTime())) return date.toLocaleString();
+  }
+  return String(value);
+}
 
 export function parsePairList(value) {
   if (Array.isArray(value)) return value.map((s) => String(s).trim()).filter(Boolean);
@@ -24,7 +100,9 @@ export function isPairListKey(key) {
 }
 
 export function formatSettingKey(key) {
-  return SETTING_LABELS[key] || key.replace(/_/g, " ");
+  if (SETTING_LABELS[key]) return SETTING_LABELS[key];
+  const text = String(key).replace(/_json$/, "").replace(/_/g, " ").replace(/\|/g, " · ").trim();
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 export function formatSettingValue(key, value) {
@@ -32,7 +110,7 @@ export function formatSettingValue(key, value) {
     const pairs = parsePairList(value);
     return pairs.length ? `${pairs.length} pairs` : "None";
   }
-  if (key === "min_final_confidence") {
+  if (PERCENT_KEYS.has(key)) {
     const n = Number(value);
     return Number.isFinite(n) ? `${(n * 100).toFixed(0)}%` : String(value);
   }
@@ -40,11 +118,9 @@ export function formatSettingValue(key, value) {
     const n = Number(value);
     return Number.isFinite(n) ? `${n}%` : String(value);
   }
-  if (key === "broadcast_signals" || key === "predictions_enabled") {
-    return value === true || value === "true" ? "Yes" : "No";
-  }
-  if (Array.isArray(value)) return value.join(", ");
-  return String(value ?? "—");
+  if (key === "ml_mode") return value === "active" ? "Champion model" : readableValue(value);
+  if (key === "training_mode") return value === "manual" ? "Manual" : "Automatic";
+  return readableValue(value);
 }
 
 export function formatServerConfig(cfg) {
@@ -121,8 +197,10 @@ export function formatAuditDetail(raw) {
   if (data.pnl != null) parts.push(`PnL ${data.pnl}`);
   if (data.count != null) parts.push(`${data.count} records`);
   if (parts.length) return parts.join(" · ");
+  if (Array.isArray(data)) return readableValue(data);
   return Object.entries(data)
-    .map(([k, v]) => `${formatSettingKey(k)}: ${typeof v === "object" ? JSON.stringify(v) : v}`)
+    .filter(([, v]) => v !== null)
+    .map(([k, v]) => `${formatSettingKey(k)}: ${k in SETTING_LABELS ? formatSettingValue(k, v) : readableValue(v)}`)
     .join(" · ");
 }
 

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api/client.js";
 import PageAlerts from "../components/PageAlerts.jsx";
 import TrainingReadiness from "../components/TrainingReadiness.jsx";
+import DataView from "../components/DataView.jsx";
 import {
   formatFeedbackLabel,
   formatMarketDirection,
@@ -273,10 +274,10 @@ export default function TrainingRecordsPage() {
                 {r.admin_notes && <p className="mb-2">Notes: {r.admin_notes}</p>}
                 {r.training_sample ? (
                   <div>
-                    <p className="mb-1 font-medium text-[#e6edf3]">Raw training sample</p>
-                    <pre className="max-h-64 overflow-auto rounded border border-[#30363d] bg-[#0d1117] p-2 text-[11px] leading-relaxed text-[#c9d1d9]">
-                      {JSON.stringify(r.training_sample, null, 2)}
-                    </pre>
+                    <p className="mb-1 font-medium text-[#e6edf3]">What the model learns from this record</p>
+                    <div className="max-h-64 overflow-auto rounded border border-[#30363d] bg-[#0d1117] p-2">
+                      <DataView data={r.training_sample} />
+                    </div>
                   </div>
                 ) : (
                   <p className="text-[#f0883e]">Not enough cross-checked data to build a training row yet.</p>

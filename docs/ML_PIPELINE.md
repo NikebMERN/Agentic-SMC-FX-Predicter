@@ -13,9 +13,9 @@ trade duration, SL/TP traversal, duplicate payloads and statistical
 consistency. Records move through pending, approved, rejected and gold
 governance tiers. Dataset manifests are immutable, comparable and promotable.
 
-The training collector (`services/training_collector.py`) analyzes a few pairs every 15
-minutes and saves the setups it finds, at most one per pair every 4 hours. Admins turn it
-on or off and pick its pairs under Training data readiness. Its setups belong to no user
+The training collector (`services/training_collector.py`) analyzes 5 of its (up to
+20) pairs every 15 minutes, in turn, and saves the setups it finds, at most one per pair every 4 hours. Admins turn it
+on or off and pick its pairs under ML operations. Its setups belong to no user
 and are left out of accuracy and performance figures.
 
 Training mode (`services/training_autopilot.py`): in automatic mode (default) the same
