@@ -171,4 +171,20 @@ def verify_due_outcomes(limit: int = 50) -> int:
     for rid in ids:
         if verify_prediction_outcome(rid):
             count += 1
+            _rescore_training_record(rid)
     return count
+
+
+def _rescore_training_record(review_id: int) -> None:
+    """The training record is first scored when the market check finishes, just before the
+    SL/TP outcome exists. Score it again now, or it stays below the bar for training."""
+    from db.models import TrainingRecord
+    from services.training_service import reconcile_training_record
+
+    db = SessionLocal()
+    try:
+        exists = db.query(TrainingRecord.id).filter(TrainingRecord.prediction_id == review_id).first()
+    finally:
+        db.close()
+    if exists:
+        reconcile_training_record(review_id)

@@ -89,6 +89,7 @@ def _load_db_cases(
         import json
         from db.models import PredictionReview, SignalOutcome
         from db.session import SessionLocal
+        from services.training_collector import not_collected
     except Exception as exc:
         log.warning("comparable history: database unavailable (%s)", exc)
         return []
@@ -101,7 +102,7 @@ def _load_db_cases(
             db.query(PredictionReview, SignalOutcome)
             .join(SignalOutcome, SignalOutcome.prediction_id == PredictionReview.id)
             .filter(PredictionReview.created_at >= cutoff)
-            .filter(PredictionReview.symbol == pair_n)
+            .filter(PredictionReview.symbol == pair_n, not_collected())
             .order_by(PredictionReview.created_at.desc())
             .limit(2000)
             .all()

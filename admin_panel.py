@@ -1541,9 +1541,11 @@ def export_training_dataset_route(admin_id):
 def admin_analytics(admin_id):
     import json as _json
     from db.models import MarketVerification, PredictionReview, TrainingRecord
+    from services.training_collector import not_collected
     db = SessionLocal()
     try:
-        reviews = db.query(PredictionReview).filter(PredictionReview.status == "evaluated").all()
+        reviews = db.query(PredictionReview).filter(
+            PredictionReview.status == "evaluated", not_collected()).all()
         by_pair: dict[str, dict] = {}
         by_interval: dict[str, dict] = {}
         by_horizon: dict[str, dict] = {}
@@ -1554,7 +1556,7 @@ def admin_analytics(admin_id):
         verify_failures = db.query(PredictionReview).filter(
             PredictionReview.status == "verification_failed"
         ).count()
-        all_reviews = db.query(PredictionReview).all()
+        all_reviews = db.query(PredictionReview).filter(not_collected()).all()
         for r in all_reviews:
             by_action[r.predicted_action] = by_action.get(r.predicted_action, 0) + 1
 
@@ -1956,7 +1958,30 @@ def ml_training_run(admin_id, run_id):
 def ml_training_readiness(admin_id):
     """How many approved records exist vs what a retrain needs."""
     from services.nightly_retrain import training_readiness
-    return jsonify(training_readiness())
+    from services.training_collector import status
+    return jsonify({**training_readiness(), "collector": status()})
+
+
+@admin_bp.route("/admin/api/ml/training-collector", methods=["PUT"])
+@admin_required
+def ml_training_collector(admin_id):
+    """Turn the background collector on or off and choose its pairs."""
+    from services import training_collector
+    data = request.get_json(silent=True) or {}
+    enabled, pairs = data.get("enabled"), data.get("pairs")
+    if enabled is not None and not isinstance(enabled, bool):
+        return jsonify({"error": "enabled must be true or false"}), 400
+    if pairs is not None and not isinstance(pairs, list):
+        return jsonify({"error": "pairs must be a list"}), 400
+    if enabled is None and pairs is None:
+        return jsonify({"error": "Nothing to update"}), 400
+    try:
+        training_collector.configure(enabled=enabled, pairs=pairs)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    log_admin_action(admin_id, "update_training_collector", "settings", None,
+                     {"enabled": enabled, "pairs": pairs})
+    return jsonify({"message": "Training collector saved", "collector": training_collector.status()})
 
 
 # Admin-tunable retrain minimums: request field -> (settings key, low, high)

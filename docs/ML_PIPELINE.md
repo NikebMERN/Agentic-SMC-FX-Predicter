@@ -13,6 +13,11 @@ trade duration, SL/TP traversal, duplicate payloads and statistical
 consistency. Records move through pending, approved, rejected and gold
 governance tiers. Dataset manifests are immutable, comparable and promotable.
 
+The training collector (`services/training_collector.py`) analyzes a few pairs every 15
+minutes and saves the setups it finds, at most one per pair every 4 hours. Admins turn it
+on or off and pick its pairs under Training data readiness. Its setups belong to no user
+and are left out of accuracy and performance figures.
+
 Retraining requires minimum sample volume, multiple markets and strategies,
 and sufficient quality. Candidate and active models are compared with win
 rate, profit factor, expectancy, drawdown, precision, recall, F1 and Sharpe.

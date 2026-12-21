@@ -59,14 +59,20 @@ def record_prediction_from_result(
     horizon: str = "intraday",
     signal_id: int | None = None,
     source: str = "web",
+    collected_as: str | None = None,
 ):
-    """Persist a pipeline result as a tracked prediction review (or shadow)."""
+    """Persist a pipeline result as a tracked prediction review (or shadow).
+
+    collected_as: set by services/training_collector.py; stores the setup as a shadow
+    under that reason, so it never counts as a prediction made for a user."""
     decision = result.get("decision") or {}
     entry = decision.get("entry")
     if entry is None and result.get("analysis_summary"):
         entry = result["analysis_summary"].get("price")
 
     is_shadow, shadow_reason, rule_action = _shadow_context(result, decision)
+    if collected_as:
+        is_shadow, shadow_reason = True, collected_as
     predicted_action = decision.get("action", "NO_TRADE")
     if is_shadow and rule_action:
         # Keep rule direction so triple-barrier outcome resolution can run
@@ -120,7 +126,7 @@ def record_prediction_from_result(
         is_shadow=is_shadow,
         shadow_reason=shadow_reason,
     )
-    if review and result.get("chart"):
+    if review and result.get("chart") and not collected_as:
         save_chart(review.id, result["chart"])
     # WAIT_FOR_CONFIRMATION is watched even when it is stored as a shadow (vetoed)
     # record: the user is told when the setup confirms and is ready to enter.

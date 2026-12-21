@@ -475,7 +475,9 @@ def list_reviews(
 ) -> list[dict]:
     db = SessionLocal()
     try:
-        q = db.query(PredictionReview).order_by(PredictionReview.id.desc())
+        # The collector's setups are listed on Training records, not among predictions.
+        from services.training_collector import not_collected
+        q = db.query(PredictionReview).filter(not_collected()).order_by(PredictionReview.id.desc())
         if status:
             q = q.filter(PredictionReview.status == status)
         if user_id is not None:

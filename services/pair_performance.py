@@ -35,6 +35,7 @@ def aggregate_pair_performance(
     trading_style: str = "intraday",
     model_version_id: int | None = None,
 ) -> PairPerformance | None:
+    from services.training_collector import not_collected
     db = SessionLocal()
     try:
         q = (
@@ -44,6 +45,7 @@ def aggregate_pair_performance(
                 PredictionReview.symbol == symbol.upper(),
                 PredictionReview.interval == interval,
                 PredictionReview.trading_style == trading_style,
+                not_collected(),
             )
         )
         rows = q.all()

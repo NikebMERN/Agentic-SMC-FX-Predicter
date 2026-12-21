@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client.js";
+import TrainingCollector from "./TrainingCollector.jsx";
 
 const FIELDS = [
   ["min_total_records", "Approved records (whole dataset)"],
@@ -152,6 +153,8 @@ export default function TrainingReadiness({ refreshKey = 0, compact = false, onC
           {message && <span className="text-[#3fb950]">{message}</span>}
         </div>
       )}
+
+      {!compact && data.collector && <TrainingCollector collector={data.collector} onSaved={load} />}
 
       {!compact && groups.length > 0 && (
         <div className="mb-3 max-h-64 overflow-auto rounded border border-[#30363d]">

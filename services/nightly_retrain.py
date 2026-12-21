@@ -115,6 +115,7 @@ def training_requirements() -> dict:
 def _load_training_records() -> list[dict]:
     db = SessionLocal()
     try:
+        from services.training_collector import REASON_SIGNAL
         from services.training_service import training_eligible_filters
         rows = (
             db.query(TrainingRecord)
@@ -151,7 +152,8 @@ def _load_training_records() -> list[dict]:
                     label = 0
             if label is None:
                 continue
-            # Shadow setups train at reduced weight
+            # Shadow setups train at reduced weight, except the collector's accepted
+            # signals: those passed every rule, they were just not made for a user.
             is_shadow = bool(getattr(review, "is_shadow", False))
             meta = feats.get("meta_features") or feats
             if isinstance(meta, dict) and len(meta) >= 8:
@@ -161,7 +163,7 @@ def _load_training_records() -> list[dict]:
             if len(feature_dict) < 5:
                 continue
             base_weight = calculate_sample_weight(row.created_at or datetime.utcnow())
-            if is_shadow:
+            if is_shadow and review.shadow_reason != REASON_SIGNAL:
                 base_weight *= 0.35
             rr = float(review.risk_reward_planned or feats.get("risk_reward_planned") or 1.5)
             if outcome is not None and outcome.r_multiple is not None:

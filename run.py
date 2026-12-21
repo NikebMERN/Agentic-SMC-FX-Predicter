@@ -943,6 +943,10 @@ def start_scheduler():
             evaluate_all_active_pairs()
             drain_retrain_queue()
 
+        def _collect():
+            from services.training_collector import collect
+            collect()
+
         weekly_cron = os.getenv("WEEKLY_RETRAIN_CRON", "0 3 * * 0")
         wparts = weekly_cron.split()
         if len(wparts) == 5:
@@ -957,8 +961,10 @@ def start_scheduler():
         sched.add_job(_weekly, wtrigger, id="weekly_retrain", replace_existing=True)
         sched.add_job(_alerts, "interval", minutes=15, id="alert_scanner", replace_existing=True)
         sched.add_job(_drift, "interval", minutes=60, id="drift_monitor", replace_existing=True)
+        from services.training_collector import SCAN_MINUTES
+        sched.add_job(_collect, "interval", minutes=SCAN_MINUTES, id="training_collector", replace_existing=True)
         sched.start()
-        log.info("APScheduler started (nightly+weekly retrain, drift monitor, 15m alert scan)")
+        log.info("APScheduler started (nightly+weekly retrain, drift monitor, 15m alert scan, training collector)")
         return sched
     except Exception as exc:
         log.warning("Scheduler not started: %s", exc)
