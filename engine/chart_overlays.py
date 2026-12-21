@@ -76,7 +76,7 @@ def _next_kill_zone(now_ny: datetime) -> tuple[str, datetime]:
     return KILL_ZONES_NY[0][2], now_ny + timedelta(days=1)
 
 
-def build_waiting_for(analysis: dict, decision: dict, symbol: str) -> dict | None:
+def build_waiting_for(analysis: dict, decision: dict, symbol: str, data_valid: bool = True) -> dict | None:
     if decision.get("action") != "WAIT_FOR_CONFIRMATION":
         return None
     bull = _bull(decision.get("direction"))
@@ -159,7 +159,8 @@ def build_waiting_for(analysis: dict, decision: dict, symbol: str) -> dict | Non
             "price": better,
         })
 
-    limit_plan = _limit_plan(zones, bull, price, target, analysis, symbol)
+    # Never offer an order "to place now" priced from stale or broken candles.
+    limit_plan = _limit_plan(zones, bull, price, target, analysis, symbol) if data_valid else None
     other = [r for r in reasons if not any(k in r.lower() for k in
              ("refine", "mss", "choch", "displac", "sweep", "discount", "premium", "equilibrium",
               "kill zone", "risk/reward", "rr "))]

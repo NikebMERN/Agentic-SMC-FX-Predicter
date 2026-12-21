@@ -10,7 +10,7 @@ from flask_cors import CORS  # type: ignore
 from flask_limiter import Limiter  # type: ignore
 from utils.client_ip import client_ip
 
-from engine.data import normalize_symbol, validate_interval, supported_intervals
+from engine.data import DataUnavailableError, normalize_symbol, validate_interval, supported_intervals
 from engine.pipeline import predict_symbol
 from utils.config import (
     CORS_ORIGINS,
@@ -1258,6 +1258,10 @@ def analyze(user_id):
         result["quota"] = quota_msg
         _send_web_signal_to_telegram(user_id, result)
         return jsonify(result)
+    except DataUnavailableError as exc:
+        increment_quota(user_id)
+        return jsonify({"error": f"{exc} This analysis was not counted.",
+                        "code": "market_data_unavailable"}), 503
     except Exception as exc:
         increment_quota(user_id)
         log.exception("analyze failed for %s", symbol)
@@ -1439,6 +1443,9 @@ def predict_stream(user_id, account_id):
             )
             yield f"data: [PREDICT] Prediction process completed.\n\n"
 
+        except DataUnavailableError as exc:
+            increment_quota(user_id)
+            yield f"data: [ERROR] {exc}\n\n"
         except Exception:
             increment_quota(user_id)
             log.exception("predict stream failed for %s", symbol)
@@ -1664,7 +1671,9 @@ def market_candles(user_id, pair):
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except LiveCandlesUnavailable as exc:
-        return jsonify({"error": f"Live candles unavailable: {exc}"}), 503
+        log.info("live candles unavailable for %s: %s", pair, exc)
+        return jsonify({"error": "Live prices are unavailable right now.",
+                        "code": "market_data_unavailable"}), 503
     except Exception:
         log.exception("live candles failed for %s", pair)
         return jsonify({"error": "Live candles unavailable right now."}), 503

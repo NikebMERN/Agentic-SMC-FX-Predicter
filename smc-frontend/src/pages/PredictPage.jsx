@@ -463,9 +463,16 @@ export default function PredictPage() {
           </div>
         )}
 
-        {d && result?.chart && (
+        {d && (
           <div className="mb-4">
-            <AnalysisChart chart={result.chart} height={460} title={`${result.symbol} · ${result.chart.interval} · analysis`} />
+            {/* No drawn analysis (e.g. the pair is paused): still show the price chart. */}
+            <AnalysisChart
+              chart={result.chart || { symbol: result.symbol, interval: result.interval || "15min" }}
+              height={460}
+              title={result.chart
+                ? `${result.symbol} · ${result.chart.interval} · analysis`
+                : `${result.symbol} · live market`}
+            />
           </div>
         )}
 

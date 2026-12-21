@@ -14,6 +14,10 @@ INTERVAL_SEC = int(__import__("os").getenv("HEALTH_MONITOR_INTERVAL_SEC", "120")
 
 _counters: dict[str, int] = {"fetch": 0, "bot": 0}
 _alerted: set[str] = set()
+_last_alert: dict[str, float] = {}
+# One pair served from cache resets the "fetch" counter while others still fail, so the
+# counter alone would send the same alert over and over.
+ALERT_COOLDOWN_SEC = int(__import__("os").getenv("HEALTH_ALERT_COOLDOWN_SEC", "21600"))
 _running = False
 
 
@@ -21,8 +25,18 @@ def record_failure(kind: str, detail: str = ""):
     _counters[kind] = _counters.get(kind, 0) + 1
     log.warning("Health failure [%s] count=%s %s", kind, _counters[kind], detail)
     if _counters[kind] >= THRESHOLD and kind not in _alerted:
-        _send_alert(kind, detail)
         _alerted.add(kind)
+        if kind == "fetch" and _feed_outage_known():
+            return  # the feed alert already told the admins why
+        if time.time() - _last_alert.get(kind, 0) < ALERT_COOLDOWN_SEC:
+            return
+        _last_alert[kind] = time.time()
+        _send_alert(kind, detail)
+
+
+def _feed_outage_known() -> bool:
+    from services.feed_guard import last_block_reason
+    return bool(last_block_reason("oanda"))
 
 
 def record_success(kind: str):

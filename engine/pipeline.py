@@ -384,7 +384,7 @@ def _predict_locked(
 
     from engine.chart_overlays import build_chart, build_waiting_for
     try:
-        waiting_for = build_waiting_for(analysis, decision, symbol)
+        waiting_for = build_waiting_for(analysis, decision, symbol, data_valid=data_valid)
         chart = build_chart(analysis, decision, symbol, interval, waiting_for=waiting_for)
     except Exception as exc:
         log.warning("chart overlay build failed for %s: %s", symbol, exc)

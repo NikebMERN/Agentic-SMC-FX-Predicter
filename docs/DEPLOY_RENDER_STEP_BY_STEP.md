@@ -115,7 +115,7 @@ Render deploys automatically only after the GitHub **CI** checks pass
 | `SECRET_KEY` | a long random value (command below) |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | your admin login (strong password) |
 | `CORS_ORIGINS` | `https://smartflow.onrender.com` (your service URL; add a custom domain later, comma-separated) |
-| `OANDA_API_KEY` | the new OANDA practice token |
+| `OANDA_API_KEY` | the new OANDA practice token (making another token later revokes this one: update it here too) |
 | `ALPHA_VANTAGE_API_KEY` | the new key (optional backup data source) |
 | `TELEGRAM_BOT_TOKEN` | the new bot token from step 1 |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | from step 4 |

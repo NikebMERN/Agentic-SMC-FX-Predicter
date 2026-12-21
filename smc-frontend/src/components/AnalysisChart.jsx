@@ -21,6 +21,7 @@ import { LineGuide, Legend, LiveBadge, WaitingPanel } from "./ChartPanels.jsx";
 
 const POLL_MS = 3000;
 const HISTORY_BARS = 300;
+const RETRY_MS = 15000;
 
 const ZONE_COLORS = {
   ob: { bull: "rgba(34,197,94,0.16)", bear: "rgba(239,68,68,0.16)", border: { bull: "#22c55e", bear: "#ef4444" } },
@@ -126,7 +127,7 @@ export default function AnalysisChart({ chart, height = 420, showAfter = true, t
   const [layers, setLayers] = useState(() => Object.fromEntries(LAYERS.map(([k]) => [k, true])));
   const [hover, setHover] = useState(null);
   const [feed, setFeed] = useState(null);
-  const [remote, setRemote] = useState({ key: "", candles: [], error: "" });
+  const [remote, setRemote] = useState({ key: "", candles: [], error: "", stale: false });
   const [full, setFull] = useState(false);
   const wait = chart?.waiting_for;
   const dec = decimalsFor(symbol);
@@ -151,16 +152,33 @@ export default function AnalysisChart({ chart, height = 420, showAfter = true, t
   useEffect(() => {
     if (useAnalysis || !symbol) return undefined;
     let cancelled = false;
+    let timer = null;
     const q = recent ? `count=${HISTORY_BARS}` : `since=${firstAnalysis}`;
-    api(`/api/market/candles/${symbol}?interval=${tf}&${q}`)
+    // Keep trying while the feed is down, so the chart comes back without a page reload.
+    const load = () => api(`/api/market/candles/${symbol}?interval=${tf}&${q}`)
       .then((res) => {
         if (cancelled) return;
+        if (res.stale) timer = setTimeout(load, RETRY_MS * 4);
         const candles = (res.candles || []).map((c) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close }));
-        setRemote({ key: remoteKey, candles, error: "" });
+        setRemote((prev) => {
+          const last = (list) => list[list.length - 1]?.time;
+          // Same saved candles again: keep the drawn chart (and the user's zoom) as it is.
+          if (res.stale && prev.stale && prev.key === remoteKey && last(prev.candles) === last(candles)) return prev;
+          return { key: remoteKey, candles, error: "", stale: Boolean(res.stale) };
+        });
       })
-      .catch((err) => !cancelled && setRemote({ key: remoteKey, candles: [], error: err.message }));
+      .catch((err) => {
+        if (cancelled) return;
+        // A failed retry must not wipe candles that are already on the chart.
+        setRemote((prev) => (prev.key === remoteKey && prev.candles.length
+          ? prev
+          : { key: remoteKey, candles: [], error: err.message, stale: false }));
+        timer = setTimeout(load, RETRY_MS);
+      });
+    load();
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [symbol, tf, useAnalysis, recent, firstAnalysis, remoteKey]);
 
@@ -170,7 +188,8 @@ export default function AnalysisChart({ chart, height = 420, showAfter = true, t
   );
   const dataLast = data.length ? data[data.length - 1].time : 0;
   const step = INTERVAL_SECONDS[tf] || 0;
-  const liveOn = live && step > 0 && dataLast > 0 && Date.now() / 1000 - dataLast < Math.max(step * 480, 4 * 86400);
+  const delayed = !useAnalysis && remote.key === remoteKey && remote.stale;
+  const liveOn = live && !delayed && step > 0 && dataLast > 0 && Date.now() / 1000 - dataLast < Math.max(step * 480, 4 * 86400);
 
   useEffect(() => {
     liveRef.current = new Map();
@@ -405,6 +424,14 @@ export default function AnalysisChart({ chart, height = 420, showAfter = true, t
         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
           <span className="font-semibold text-slate-200">{title || `${symbol} · ${tfLabel(analysisTf)}`}</span>
           {liveOn && <LiveBadge feed={feed} dec={dec} />}
+          {delayed && (
+            <span
+              className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-300"
+              title="Live prices are unavailable right now. These are the last saved candles."
+            >
+              DELAYED · last candle {new Date(dataLast * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC
+            </span>
+          )}
           {bar && (
             <span className="font-mono">
               O {bar.open?.toFixed(dec)} H {bar.high?.toFixed(dec)} L {bar.low?.toFixed(dec)} C {bar.close?.toFixed(dec)}
@@ -460,8 +487,8 @@ export default function AnalysisChart({ chart, height = 420, showAfter = true, t
       <div className="relative">
         <div ref={boxRef} className="w-full" style={{ height: chartHeight }} />
         {!data.length && (
-          <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-500">
-            {remote.key === remoteKey && remote.error ? `Could not load ${tfLabel(tf)} candles: ${remote.error}` : `Loading ${tfLabel(tf)} candles…`}
+          <div className="absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-slate-500">
+            {remote.key === remoteKey && remote.error ? `${remote.error} Retrying automatically…` : `Loading ${tfLabel(tf)} candles…`}
           </div>
         )}
       </div>

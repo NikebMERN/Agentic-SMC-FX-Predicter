@@ -14,6 +14,7 @@ import time
 
 import requests
 
+from services import feed_guard
 from utils.logger import get_logger
 
 log = get_logger("services.market_pricing")
@@ -31,6 +32,7 @@ _account_id: str | None = None
 _instruments: tuple[float, set[str]] | None = None
 _prices: dict[str, tuple[float, dict]] = {}
 _last_error: str | None = None
+_consecutive_failures = 0
 
 
 def _config() -> tuple[str | None, str]:
@@ -42,16 +44,49 @@ def last_error() -> str | None:
     return _last_error
 
 
-def _get(path: str, **params) -> dict:
+def _request(path: str, *, timeout: float = 10, **params) -> requests.Response:
+    """GET from OANDA. Raises ProviderBlocked, without a request, while the key is known
+    to be rejected."""
+    reason = feed_guard.blocked_reason("oanda")
+    if reason:
+        raise feed_guard.ProviderBlocked(reason)
     token, host = _config()
-    r = _session.get(
+    return _session.get(
         f"{host}{path}",
         headers={"Authorization": f"Bearer {token}", "Accept-Encoding": "gzip"},
         params=params,
-        timeout=10,
+        timeout=timeout,
     )
+
+
+def _get(path: str, **params) -> dict:
+    r = _request(path, **params)
+    # Only the account list proves the key itself is bad: a 401 elsewhere can also mean a
+    # wrong account ID or data this account may not see.
+    if path == "/v3/accounts":
+        if r.status_code == 401:
+            raise feed_guard.oanda_key_rejected()
+        if r.ok:
+            feed_guard.clear("oanda")
     r.raise_for_status()
     return r.json()
+
+
+def _get_account(account: str, resource: str, **params) -> dict:
+    """GET /v3/accounts/<account>/<resource>. On 401/403, find out whether the key or only
+    the account ID is wrong; for a wrong ID switch to an account the key can use."""
+    global _account_id, _instruments
+    try:
+        return _get(f"/v3/accounts/{account}/{resource}", **params)
+    except requests.HTTPError as exc:
+        if exc.response is None or exc.response.status_code not in (401, 403):
+            raise
+        accounts = [a["id"] for a in _get("/v3/accounts").get("accounts") or []]
+        if not accounts or account in accounts:
+            raise
+        log.warning("OANDA_ACCOUNT_ID is not usable with this key; using the key's own account")
+        _account_id, _instruments = accounts[0], None
+        return _get(f"/v3/accounts/{accounts[0]}/{resource}", **params)
 
 
 def _account() -> str | None:
@@ -70,7 +105,7 @@ def _tradeable_instruments(account: str) -> set[str]:
     now = time.time()
     if _instruments and now - _instruments[0] < INSTRUMENTS_TTL_SECONDS:
         return _instruments[1]
-    names = {i["name"] for i in _get(f"/v3/accounts/{account}/instruments").get("instruments", [])}
+    names = {i["name"] for i in _get_account(account, "instruments").get("instruments", [])}
     _instruments = (now, names)
     return names
 
@@ -86,16 +121,13 @@ def _candles_available(symbol: str) -> bool:
     hit = _candles_ok.get(symbol)
     if hit and now - hit[0] < CANDLES_TTL_SECONDS:
         return hit[1]
-    token, host = _config()
     try:
-        r = _session.get(
-            f"{host}/v3/instruments/{_instrument(symbol)}/candles",
-            headers={"Authorization": f"Bearer {token}"},
-            params={"granularity": "H1", "count": 1, "price": "M"},
-            timeout=10,
-        )
+        r = _request(f"/v3/instruments/{_instrument(symbol)}/candles",
+                     granularity="H1", count=1, price="M")
     except Exception:
         return True  # network trouble is not proof the pair is unsupported
+    if r.status_code in (401, 403, 429) or r.status_code >= 500:
+        return True  # says nothing about the pair: do not cache it
     ok = not (r.status_code in (400, 404) and "instrument" in r.text.lower())
     _candles_ok[symbol] = (now, ok)
     return ok
@@ -135,7 +167,7 @@ def get_live_prices(symbols: list[str]) -> dict[str, dict]:
     Symbols OANDA does not offer are simply absent. Returns {} when OANDA is not
     configured or the request fails (see last_error()).
     """
-    global _last_error
+    global _last_error, _consecutive_failures
     token, _ = _config()
     if not token or not symbols:
         return {}
@@ -158,11 +190,12 @@ def get_live_prices(symbols: list[str]) -> dict[str, dict]:
         if not account:
             raise RuntimeError("no OANDA account found for this token")
         offered = _tradeable_instruments(account)
+        account = _account()  # may have been corrected while loading the instruments
         wanted = [_instrument(s) for s in missing if _instrument(s) in offered]
         fetched: dict[str, dict] = {}
         for i in range(0, len(wanted), 50):
             chunk = wanted[i:i + 50]
-            data = _get(f"/v3/accounts/{account}/pricing", instruments=",".join(chunk))
+            data = _get_account(account, "pricing", instruments=",".join(chunk))
             for p in data.get("prices", []):
                 bid = float(p["bids"][0]["price"]) if p.get("bids") else None
                 ask = float(p["asks"][0]["price"]) if p.get("asks") else None
@@ -185,14 +218,18 @@ def get_live_prices(symbols: list[str]) -> dict[str, dict]:
         out.update(fetched)
         _record_spreads(fetched)
         _last_error = None
+        _consecutive_failures = 0
+    except feed_guard.ProviderBlocked as exc:
+        _last_error = f"OANDA pricing unavailable: {exc}"  # the key alert covers this
     except Exception as exc:
         _last_error = f"OANDA pricing unavailable: {exc}"
+        _consecutive_failures += 1
         log.warning(_last_error)
         try:
-            from services.ops_alerts import alert_admins
-            alert_admins("feed:oanda_pricing", "Live pricing feed failing", _last_error[:300])
-        except Exception:
-            pass
+            from services.ops_alerts import feed_failure
+            feed_failure("OANDA live pricing", _consecutive_failures, _last_error)
+        except Exception as alert_exc:
+            log.debug("feed alert skipped: %s", alert_exc)
     return out
 
 

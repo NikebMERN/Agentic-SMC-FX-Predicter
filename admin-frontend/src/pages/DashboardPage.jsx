@@ -57,7 +57,10 @@ export default function DashboardPage() {
   let dataKeyLabel = "No data API key or cache";
   let dataKeyOk = dataReady;
   let dataKeyWarn = false;
-  if (liveOk) {
+  if (h.data_provider_error) {
+    dataKeyLabel = `${h.active_provider === "oanda" ? "OANDA" : "Data provider"} rejects requests: replace the API key`;
+    dataKeyOk = false;
+  } else if (liveOk) {
     dataKeyLabel = h.active_provider === "oanda" ? "OANDA live" : h.active_provider === "alphavantage" ? "Alpha Vantage live" : "Live data ready";
   } else if (anyKeySet && !liveOk) {
     dataKeyLabel = `API key set (${h.data_provider_config || "auto"}) — check DATA_PROVIDER`;

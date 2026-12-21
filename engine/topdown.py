@@ -178,7 +178,7 @@ def topdown_analyze(
                 notes.append(f"Setup frame {wanted_entry_tf} unavailable — using {entry_tf}")
                 break
     if df_entry is None:
-        raise DataUnavailableError(f"No entry-frame data for {symbol} ({style})")
+        raise DataUnavailableError(f"Live market data for {symbol} is unavailable right now. Please try again later.")
 
     note("data", f"Entry frame {entry_tf}: {len(df_entry)} candles")
 

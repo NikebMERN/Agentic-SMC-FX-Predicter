@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 import joblib
 from flask import Blueprint, jsonify, request, send_from_directory  # type: ignore
 
+from services.feed_guard import last_block_reason
 from engine.data import DATA_DIR, active_provider, csv_path, get_data, normalize_symbol, validate_interval, supported_intervals
 from engine.model_trainer import MODEL_DIR  # legacy artifact listing only
 from engine.pipeline import predict_symbol
@@ -427,6 +428,7 @@ def overview(admin_id):
             "alpha_vantage_key": av_set,
             "any_api_key_set": any_key_set,
             "live_fetch_available": live_fetch,
+            "data_provider_error": last_block_reason(provider),
             "cache_pairs_count": cache_pairs_count,
             "cached_csv_files": cached_csv_files,
             "data_ready": live_fetch or any_key_set or cache_pairs_count > 0,

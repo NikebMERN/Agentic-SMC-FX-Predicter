@@ -37,6 +37,7 @@ from utils.config import (
     OANDA_API_KEY,
     OANDA_ENV,
 )
+from services import feed_guard
 from utils.logger import get_logger
 
 log = get_logger("engine.data")
@@ -106,7 +107,7 @@ def provider_health() -> dict:
         return {name: state.copy() for name, state in _provider_health.items()}
 
 
-def _record_provider(provider: str, ok: bool, detail: str) -> None:
+def _record_provider(provider: str, ok: bool, detail: str, alert: bool = True) -> None:
     with _health_lock:
         state = _provider_health.setdefault(
             provider, {"successes": 0, "failures": 0, "consecutive_failures": 0}
@@ -117,7 +118,7 @@ def _record_provider(provider: str, ok: bool, detail: str) -> None:
         state["last_detail"] = detail
         state["last_checked_at"] = pd.Timestamp.utcnow().isoformat()
         consecutive = state["consecutive_failures"]
-    if not ok:
+    if not ok and alert:
         try:
             from services.ops_alerts import feed_failure
             feed_failure(provider, consecutive, detail)
@@ -306,9 +307,27 @@ def _fetch_oanda(symbol: str, interval: str) -> pd.DataFrame:
         headers={"Authorization": f"Bearer {OANDA_API_KEY}"},
         timeout=REQUEST_TIMEOUT,
     )
+    if resp.status_code == 401:
+        raise feed_guard.oanda_key_rejected()
     if resp.status_code != 200:
         raise LookupError(f"OANDA HTTP {resp.status_code}: {resp.text[:200]}")
     return _frame_from_oanda(resp.json().get("candles", []))
+
+
+def _alpha_vantage_error(payload: dict) -> Exception:
+    """Why Alpha Vantage sent no candles. Plan and daily-limit answers pause it, since
+    every further request gets the same answer."""
+    info = payload.get("Information") or payload.get("Note") or ""
+    # Some of these answers repeat the API key, and this text reaches logs and alerts.
+    text = str(info or payload.get("Error Message") or list(payload.keys()))
+    if ALPHA_VANTAGE_API_KEY:
+        text = text.replace(ALPHA_VANTAGE_API_KEY, "***")
+    if not info:
+        return LookupError(text)
+    seconds = (feed_guard.PLAN_RETRY_SECONDS if "premium endpoint" in text.lower()
+               else feed_guard.AUTH_RETRY_SECONDS)
+    feed_guard.block("alphavantage", text[:200], seconds)
+    return feed_guard.ProviderBlocked(text[:200])
 
 
 def _fetch_fx_intraday(symbol: str, interval: str) -> pd.DataFrame:
@@ -325,7 +344,7 @@ def _fetch_fx_intraday(symbol: str, interval: str) -> pd.DataFrame:
     payload = resp.json()
     key = f"Time Series FX ({interval})"
     if key not in payload:
-        raise LookupError(payload.get("Note") or payload.get("Error Message") or str(list(payload.keys())))
+        raise _alpha_vantage_error(payload)
     return _frame_from_series(payload[key])
 
 
@@ -342,7 +361,7 @@ def _fetch_ts_intraday(symbol: str, interval: str) -> pd.DataFrame:
     payload = resp.json()
     key = f"Time Series ({interval})"
     if key not in payload:
-        raise LookupError(payload.get("Note") or payload.get("Error Message") or str(list(payload.keys())))
+        raise _alpha_vantage_error(payload)
     return _frame_from_series(payload[key])
 
 
@@ -474,8 +493,13 @@ def get_data(symbol: str, interval: str = INTERVAL, fetch: bool = True) -> tuple
             )
         for provider, fetcher in chain:
             for attempt in range(1, PROVIDER_RETRIES + 1):
+                paused = feed_guard.blocked_reason(provider)
+                if paused:
+                    diagnostics["attempts"].append({"provider": provider, "ok": False, "detail": paused})
+                    break
                 try:
                     df = fetcher(symbol, interval)
+                    feed_guard.clear(provider)
                     if len(df) < 50:
                         raise LookupError(f"provider returned only {len(df)} candles")
                     warnings = _validate_provider_frame(df, interval)
@@ -487,6 +511,12 @@ def get_data(symbol: str, interval: str = INTERVAL, fetch: bool = True) -> tuple
                     _record_provider(provider, True, detail)
                     log.info("Fetched %d candles for %s @ %s via %s", len(df), symbol, interval, provider)
                     return drop_incomplete_last_bar(df, interval), provider
+                except feed_guard.ProviderBlocked as exc:
+                    diagnostics["attempts"].append({"provider": provider, "ok": False, "detail": str(exc)})
+                    # The OANDA alert is sent already; a backup that cannot serve is only
+                    # worth an alert when it is the main provider.
+                    _record_provider(provider, False, str(exc), alert=chain[0][0] == provider != "oanda")
+                    break
                 except Exception as exc:
                     detail = f"{fetcher.__name__} attempt {attempt}/{PROVIDER_RETRIES}: {exc}"
                     diagnostics["attempts"].append({"provider": provider, "ok": False, "detail": detail})
@@ -549,11 +579,13 @@ def get_data(symbol: str, interval: str = INTERVAL, fetch: bool = True) -> tuple
     except Exception:
         pass
 
+    log.error(
+        "No live data and no cached CSV for %s @ %s. Provider attempts: %s. Check OANDA_API_KEY, "
+        "or place a CSV at %s.", symbol, interval, diagnostics["attempts"], csv_path(symbol, interval),
+    )
+    # Users see this text on the website and in Telegram.
     raise DataUnavailableError(
-        f"No live data and no cached CSV for {symbol} @ {interval}. "
-        f"Provider attempts: {diagnostics['attempts']}. "
-        f"Set OANDA_API_KEY (preferred) or ALPHA_VANTAGE_API_KEY, "
-        f"or place a CSV at {csv_path(symbol, interval)}."
+        f"Live market data for {symbol} is unavailable right now. Please try again later."
     )
 
 

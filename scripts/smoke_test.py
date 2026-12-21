@@ -92,7 +92,7 @@ def main() -> int:
                 started = time.time()
                 status, candles = call(base, "/api/market/candles/EURUSD?interval=1min&count=3", token=token)
                 got = candles.get("candles") if isinstance(candles, dict) else None
-                check(status == 200 and bool(got), "Live price data (OANDA key works)",
+                check(status == 200 and bool(got) and not candles.get("stale"), "Live price data (OANDA key works)",
                       f"HTTP {status}, {len(got or [])} candles in {time.time() - started:.1f}s")
                 status, wallet = call(base, "/my/wallet", token=token)
                 check(status == 200, "Paper wallet (/my/wallet)", f"HTTP {status}")

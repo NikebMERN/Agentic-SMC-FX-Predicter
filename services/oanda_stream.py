@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 from collections import defaultdict
@@ -116,13 +115,21 @@ def _stream_loop(sym: str):
         return
 
     instrument = _instrument(sym)
-    url = f"{OANDA_STREAM_BASE}/v3/accounts/{os.getenv('OANDA_ACCOUNT_ID', '')}/pricing/stream"
+    from services import feed_guard
+    from services.market_pricing import _account
+
     headers = {"Authorization": f"Bearer {OANDA_API_KEY}"}
     params = {"instruments": instrument}
 
     while _has_subscribers(sym):
+        if feed_guard.blocked_reason("oanda"):
+            time.sleep(5)
+            continue
         try:
+            url = f"{OANDA_STREAM_BASE}/v3/accounts/{_account()}/pricing/stream"
             with requests.get(url, headers=headers, params=params, stream=True, timeout=60) as resp:
+                # Without this an error page reads as an empty stream and reconnects nonstop.
+                resp.raise_for_status()
                 for line in resp.iter_lines():
                     if not _has_subscribers(sym):
                         break

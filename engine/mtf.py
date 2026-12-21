@@ -177,7 +177,7 @@ def _mtf_analyze_legacy(symbol: str, fetch: bool, progress=None) -> dict:
         df_entry, source = _load(symbol, LIQUIDITY_TF, fetch)
         notes.append(f"30min data unavailable — entry frame fell back to {entry_tf}")
     if df_entry is None:
-        raise DataUnavailableError(f"No entry-frame data for {symbol}")
+        raise DataUnavailableError(f"Live market data for {symbol} is unavailable right now. Please try again later.")
     note("data", f"Entry frame {entry_tf}: {len(df_entry)} candles ({source})")
 
     # ---- 1H liquidity frame -------------------------------------------
