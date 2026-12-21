@@ -2,7 +2,7 @@
 
 A Python platform that predicts forex market direction by aggregating
 **only valid** Smart Money Concepts (SMC) and Inner Circle Trader (ICT)
-signals, blended with a **champion meta-model** (nightly/weekly trained,
+signals, blended with a **champion meta-model** (trained in the background,
 never fit on the request path).
 
 ## One command to run everything

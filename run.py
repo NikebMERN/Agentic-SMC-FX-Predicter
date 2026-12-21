@@ -906,65 +906,46 @@ def stop_single_service_background() -> None:
 
 
 def start_scheduler():
-    """APScheduler: nightly retrain + alert scanner."""
+    """APScheduler: training autopilot, alert scanner, drift monitor."""
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
-        from apscheduler.triggers.cron import CronTrigger
+        from datetime import datetime, timedelta, timezone
         import os
 
-        cron = os.getenv("NIGHTLY_RETRAIN_CRON", "0 2 * * *")
         tz = os.getenv("NIGHTLY_RETRAIN_TZ", "America/New_York")
-        parts = cron.split()
-        if len(parts) == 5:
-            minute, hour, day, month, dow = parts
-            trigger = CronTrigger(minute=minute, hour=hour, day=day, month=month, day_of_week=dow, timezone=tz)
-        else:
-            trigger = CronTrigger(hour=2, minute=0, timezone=tz)
-
         sched = BackgroundScheduler(
             timezone=tz,
             job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 900},
         )
 
-        def _nightly():
-            from services.nightly_retrain import run_retrain
-            run_retrain(run_type="NIGHTLY")
-
         def _alerts():
             from services.alert_scanner import run_alert_scan
             run_alert_scan()
 
-        def _weekly():
-            from services.nightly_retrain import run_retrain
-            run_retrain(run_type="WEEKLY")
-
         def _drift():
             from services.drift_monitor import drain_retrain_queue, evaluate_all_active_pairs
+            from services.training_autopilot import AUTOMATIC, get_config
             evaluate_all_active_pairs()
-            drain_retrain_queue()
+            if get_config()["mode"] == AUTOMATIC:
+                drain_retrain_queue()
 
-        def _collect():
-            from services.training_collector import collect
-            collect()
+        def _training():
+            from services.training_autopilot import run_cycle
+            run_cycle()
 
-        weekly_cron = os.getenv("WEEKLY_RETRAIN_CRON", "0 3 * * 0")
-        wparts = weekly_cron.split()
-        if len(wparts) == 5:
-            wtrigger = CronTrigger(
-                minute=wparts[0], hour=wparts[1], day=wparts[2],
-                month=wparts[3], day_of_week=wparts[4], timezone=tz,
-            )
-        else:
-            wtrigger = CronTrigger(day_of_week="sun", hour=3, minute=0, timezone=tz)
-
-        sched.add_job(_nightly, trigger, id="nightly_retrain", replace_existing=True)
-        sched.add_job(_weekly, wtrigger, id="weekly_retrain", replace_existing=True)
         sched.add_job(_alerts, "interval", minutes=15, id="alert_scanner", replace_existing=True)
         sched.add_job(_drift, "interval", minutes=60, id="drift_monitor", replace_existing=True)
-        from services.training_collector import SCAN_MINUTES
-        sched.add_job(_collect, "interval", minutes=SCAN_MINUTES, id="training_collector", replace_existing=True)
+        # Collects data, approves it and retrains when it is time. It starts soon after boot:
+        # a server that restarts often would otherwise never reach the first check.
+        from services import training_autopilot
+        sched.add_job(
+            _training, "interval", minutes=training_autopilot.CHECK_MINUTES, id="training_cycle",
+            next_run_time=datetime.now(timezone.utc) + timedelta(minutes=training_autopilot.FIRST_CHECK_MINUTES),
+            replace_existing=True,
+        )
+        training_autopilot.mark_scheduler_started()
         sched.start()
-        log.info("APScheduler started (nightly+weekly retrain, drift monitor, 15m alert scan, training collector)")
+        log.info("APScheduler started (training autopilot, drift monitor, 15m alert scan)")
         return sched
     except Exception as exc:
         log.warning("Scheduler not started: %s", exc)

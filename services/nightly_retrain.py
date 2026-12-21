@@ -1,4 +1,4 @@
-"""Nightly meta-model retraining with Redis distributed lock."""
+"""Meta-model retraining with Redis distributed lock."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,7 @@ import threading
 from datetime import datetime, timedelta
 
 
-from db.models import BacktestRun, TrainingRecord, TrainingRun
+from db.models import BacktestRun, PredictionReview, TrainingRecord, TrainingRun
 from db.session import SessionLocal
 from ml.backtest_model import run_walk_forward_backtest
 from ml.promotion_gate import evaluate_promotion
@@ -115,10 +115,13 @@ def training_requirements() -> dict:
 def _load_training_records() -> list[dict]:
     db = SessionLocal()
     try:
+        from sqlalchemy.orm import joinedload
         from services.training_collector import REASON_SIGNAL
         from services.training_service import training_eligible_filters
         rows = (
             db.query(TrainingRecord)
+            # one query: a query per record is very slow on a remote database
+            .options(joinedload(TrainingRecord.prediction).joinedload(PredictionReview.signal_outcome))
             .filter(*training_eligible_filters())
             .order_by(TrainingRecord.created_at.asc())
             .all()
@@ -214,6 +217,7 @@ def _best_window(dates: list) -> tuple[int, int, bool]:
 
 def _group_progress(groups: dict[tuple, list[dict]], req: dict) -> list[dict]:
     out = []
+    recent = datetime.utcnow() - timedelta(days=14)
     for (symbol, interval, style), recs in groups.items():
         dates = [r["date"] for r in recs]
         span = (max(dates) - min(dates)).total_seconds() / 86400 if dates else 0.0
@@ -221,6 +225,7 @@ def _group_progress(groups: dict[tuple, list[dict]], req: dict) -> list[dict]:
         out.append({
             "symbol": symbol, "interval": interval, "trading_style": style,
             "records": len(recs),
+            "recent_records": sum(1 for d in dates if d >= recent),
             "span_days": round(span, 1),
             "first": min(dates).isoformat() if dates else None,
             "last": max(dates).isoformat() if dates else None,
@@ -368,7 +373,7 @@ def expire_stale_runs() -> int:
 
 
 def run_retrain(*, run_type: str = "NIGHTLY", pairs: list[str] | None = None) -> dict:
-    """Run a retrain now, in this thread (scheduler, drift monitor)."""
+    """Run a retrain now, in this thread (training autopilot, drift monitor)."""
     if not acquire_lock():
         return {"status": "SKIPPED", "reason": "Another retrain is already running"}
     try:
@@ -488,6 +493,9 @@ def _execute_run(run_id: int, *, run_type: str, pairs: list[str] | None) -> dict
 
         status = "COMPLETED" if not errors else "COMPLETED_WITH_ERRORS"
         _finalize_run(run_id, status, pairs_processed, models_created, models_promoted, errors, notes)
+        if not pairs:  # a one-pair retrain leaves the other pairs' new records untrained
+            from services.training_autopilot import mark_trained
+            mark_trained(len(records))
         return {
             "run_id": run_id,
             "status": status,
@@ -596,8 +604,8 @@ def _train_pair_group(
         except json.JSONDecodeError:
             pass
 
-    # Intraday / weekly full runs may auto-promote when OOS expectancy/PF/DD beat champion
-    allow_auto = style == "intraday" or run_type in ("WEEKLY", "DRIFT", "MANUAL")
+    # Intraday / full runs may auto-promote when OOS expectancy/PF/DD beat champion
+    allow_auto = style == "intraday" or run_type in ("AUTO", "DRIFT", "MANUAL")
     promo = evaluate_promotion(metrics, active_metrics, allow_auto_promote=allow_auto)
     from db.models import ShadowEvaluation
     db = SessionLocal()

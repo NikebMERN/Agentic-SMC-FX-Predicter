@@ -248,7 +248,7 @@ class TrainingRun(Base):
     __tablename__ = 'training_runs'
     id = Column(Integer, primary_key=True)
     run_type = Column(String(16), default='NIGHTLY', nullable=False)
-    status = Column(String(16), default='QUEUED', nullable=False, index=True)
+    status = Column(String(32), default='QUEUED', nullable=False, index=True)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
     error_message = Column(Text, nullable=True)

@@ -198,6 +198,6 @@ def test_collector_is_scheduled():
     import run
     sched = run.start_scheduler()
     try:
-        assert sched.get_job("training_collector") is not None
+        assert sched.get_job("training_cycle") is not None
     finally:
         sched.shutdown(wait=False)

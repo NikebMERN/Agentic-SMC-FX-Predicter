@@ -584,14 +584,15 @@ def review_training_record(
     return row
 
 
-def approve_clean_records(limit: int = 1000) -> dict:
+def approve_clean_records(limit: int = 1000, *, lock: bool = True, note: str | None = None) -> dict:
     """Approve, in one go, every record the automatic checks already trust.
 
     "Clean" = validation tier APPROVED/GOLD (score 0.75+: market replay, SL/TP
     outcome, realized R), not suspicious, no user/market conflict, a usable
     feature snapshot and label, and no admin decision yet. This is the bulk
     version of pressing Approve on each such record when the training policy
-    requires admin approval.
+    requires admin approval. lock=False (automatic mode) leaves the record open to
+    later re-checks instead of treating it as an admin decision.
     """
     db = SessionLocal()
     try:
@@ -618,10 +619,10 @@ def approve_clean_records(limit: int = 1000) -> dict:
                 skipped += 1
                 continue
             row.admin_status = "APPROVED"
-            row.admin_locked = True
+            row.admin_locked = lock
             row.label_quality_score = max(row.label_quality_score or 0, 0.85)
             row.reviewed_at = now
-            row.admin_notes = row.admin_notes or "Approved in bulk: clean, market-verified record"
+            row.admin_notes = row.admin_notes or note or "Approved in bulk: clean, market-verified record"
             approved += 1
         db.commit()
         return {"approved": approved, "skipped": skipped}

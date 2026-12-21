@@ -1958,8 +1958,35 @@ def ml_training_run(admin_id, run_id):
 def ml_training_readiness(admin_id):
     """How many approved records exist vs what a retrain needs."""
     from services.nightly_retrain import training_readiness
-    from services.training_collector import status
-    return jsonify({**training_readiness(), "collector": status()})
+    from services import training_autopilot, training_collector
+    readiness = training_readiness()
+    return jsonify({**readiness, "collector": training_collector.status(),
+                    "autopilot": training_autopilot.status(readiness)})
+
+
+@admin_bp.route("/admin/api/ml/training-autopilot", methods=["PUT"])
+@admin_required
+def ml_training_autopilot(admin_id):
+    """Training mode (automatic or manual) and when automatic training starts."""
+    from services import training_autopilot
+    data = request.get_json(silent=True)
+    try:
+        config = training_autopilot.configure(data if isinstance(data, dict) else {})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    log_admin_action(admin_id, "update_training_autopilot", "settings", None, config)
+    return jsonify({"message": "Training settings saved", **config})
+
+
+@admin_bp.route("/admin/api/ml/training-check", methods=["POST"])
+@admin_required
+def ml_training_check(admin_id):
+    """Run the background training check now instead of waiting for the timer."""
+    from services import training_autopilot
+    if not training_autopilot.start_cycle():
+        return jsonify({"error": "A check is already running"}), 409
+    log_admin_action(admin_id, "training_check_now", "settings", None, {})
+    return jsonify({"message": "Check started"}), 202
 
 
 @admin_bp.route("/admin/api/ml/training-collector", methods=["PUT"])

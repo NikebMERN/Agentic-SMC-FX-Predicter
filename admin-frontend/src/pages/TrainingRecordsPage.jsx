@@ -144,9 +144,8 @@ export default function TrainingRecordsPage() {
       <h1 className="mb-2 text-lg font-semibold">Training records</h1>
       <p className="mb-4 max-w-3xl text-sm text-[#8b949e]">
         Each closed signal becomes a record. The market replay, the SL/TP outcome and user feedback are cross-checked
-        automatically. A record counts for training once it is approved: automatically when "auto-approve clean records"
-        {" "}is on in Thresholds → training, otherwise by you (one by one, or all clean ones with one click). Your decisions
-        {" "}are kept, and a record you approve counts even with a lower automatic score.
+        automatically. In automatic training mode clean records are approved for you; in manual mode you approve them
+        {" "}here. Your decisions are kept, and a record you approve counts even with a lower automatic score.
       </p>
       <PageAlerts error={error} notice={notice} onClearNotice={() => setNotice("")} />
       <div className="mb-4"><TrainingReadiness refreshKey={readinessKey} compact onChanged={() => loadRecords(filter)} /></div>

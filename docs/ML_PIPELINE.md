@@ -18,6 +18,10 @@ minutes and saves the setups it finds, at most one per pair every 4 hours. Admin
 on or off and pick its pairs under Training data readiness. Its setups belong to no user
 and are left out of accuracy and performance figures.
 
+Training mode (`services/training_autopilot.py`): in automatic mode (default) the same
+15-minute check approves clean, market-verified records and retrains after 50 new ones, or
+after 7 days if any arrived, at most once a day. In manual mode the admin does both.
+
 Retraining requires minimum sample volume, multiple markets and strategies,
 and sufficient quality. Candidate and active models are compared with win
 rate, profit factor, expectancy, drawdown, precision, recall, F1 and Sharpe.
