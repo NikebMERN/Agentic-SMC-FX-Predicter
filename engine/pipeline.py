@@ -133,7 +133,7 @@ def predict_symbol(
     if ladder:
         lock_key = f"{symbol}_custom_{'_'.join(t[0] for t in ladder.values())}"
     with _lock_for(lock_key):
-        return _predict_locked(
+        result = _predict_locked(
             symbol, interval, fetch, strategy_mode, on_progress, mtf, style,
             account={
                 "balance": balance,
@@ -144,6 +144,9 @@ def predict_symbol(
             },
             ladder=ladder,
         )
+    # The rules this analysis was made with, so a later re-check can use the same ones.
+    result["request_options"] = {"min_confidence": min_confidence, "timeframes": timeframes or None}
+    return result
 
 
 def _predict_locked(

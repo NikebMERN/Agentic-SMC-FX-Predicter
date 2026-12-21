@@ -59,12 +59,16 @@ def extract_confirmation_reason(decision: dict) -> str:
 
 def _predict_params(result: dict) -> dict:
     mtf_ctx = result.get("mtf_context") or {}
+    options = result.get("request_options") or {}
     return {
         "interval": result.get("interval"),
         "mtf": bool(mtf_ctx.get("enabled") or result.get("mtf")),
         "strategy_mode": result.get("strategy", "both"),
         "trading_style": result.get("trading_style", "intraday"),
         "fetch": True,
+        # The user's own rules: the setup must confirm under the settings they asked for.
+        "min_confidence": options.get("min_confidence"),
+        "timeframes": options.get("timeframes"),
     }
 
 
@@ -265,6 +269,8 @@ def _run_predict(row: ConfirmationWatch) -> dict:
         mtf=bool(mtf) if mtf is not None else None,
         trading_style=params.get("trading_style", row.trading_style or "intraday"),
         user_id=row.user_id,
+        timeframes=params.get("timeframes"),
+        min_confidence=params.get("min_confidence"),
     )
 
 

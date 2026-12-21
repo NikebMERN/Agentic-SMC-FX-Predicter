@@ -261,3 +261,36 @@ def test_materialize_creates_review(client, approved_user):
     body = res.get_json()
     assert body["review"]["can_record_trade_entry"] is True
     assert body["review"]["predicted_action"] == "BUY_BIAS"
+
+
+def test_recheck_uses_the_users_own_confidence_and_timeframes(approved_user):
+    import services.confirmation_monitor as cm
+
+    timeframes = {"bias": "240min", "structure": "60min", "entry": "15min", "execution": "5min"}
+    result = {**_wait_result("AUDUSD"),
+              "request_options": {"min_confidence": 75.0, "timeframes": timeframes}}
+    review = record_prediction_from_result(user_id=approved_user["id"], result=result, source="web")
+    db = SessionLocal()
+    try:
+        watch = db.query(ConfirmationWatch).filter(
+            ConfirmationWatch.source_review_id == review.id).first()
+        with patch.object(cm, "predict_symbol", return_value=_wait_result("AUDUSD")) as predict:
+            cm._run_predict(watch)
+        assert predict.call_args.kwargs["min_confidence"] == 75.0
+        assert predict.call_args.kwargs["timeframes"] == timeframes
+        # A watch saved before these settings were stored still re-checks with the defaults.
+        watch.params_json = '{"interval": "60min", "mtf": true}'
+        with patch.object(cm, "predict_symbol", return_value=_wait_result("AUDUSD")) as predict:
+            cm._run_predict(watch)
+        assert predict.call_args.kwargs["min_confidence"] is None
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_analysis_result_carries_the_request_settings(monkeypatch):
+    from engine import pipeline
+
+    monkeypatch.setattr(pipeline, "_predict_locked", lambda *a, **k: {"symbol": "EURUSD"})
+    out = pipeline.predict_symbol("EURUSD", min_confidence=40)
+    assert out["request_options"] == {"min_confidence": 40, "timeframes": None}
