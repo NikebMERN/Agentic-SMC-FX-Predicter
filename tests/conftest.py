@@ -71,6 +71,10 @@ def synthetic_csv(synthetic_ohlc, tmp_path_factory) -> str:
 @pytest.fixture(scope="session")
 def initialized_db():
     """Fresh sqlite schema + bootstrapped admin for API tests."""
+    # An earlier test may have opened the database. Linux deletes an open file without
+    # complaint and the pooled connection then fails with "disk I/O error".
+    from db.session import engine
+    engine.dispose()
     if os.path.exists(_TEST_DB):
         try:
             os.remove(_TEST_DB)
@@ -79,7 +83,6 @@ def initialized_db():
     from run import init_database
     assert init_database() is True
     yield
-    from db.session import engine
     engine.dispose()
     try:
         if os.path.exists(_TEST_DB):
