@@ -1,7 +1,9 @@
 # bot.py
 """Telegram bot: pick a pair, run full pipeline, per-user delivery via /link."""
 import asyncio
+import logging
 import math
+import time
 
 from telegram import Bot, Update, InlineKeyboardButton, InlineKeyboardMarkup  # type: ignore
 from telegram.error import Conflict, NetworkError, RetryAfter, TimedOut  # type: ignore
@@ -899,7 +901,41 @@ async def _clear_webhook_for_polling(bot: Bot) -> bool:
         return False
 
 
-_conflict_count = 0
+# During a deploy the old server keeps polling until the new one is healthy and it has shut
+# down, so Telegram reports a conflict for a minute or two. Polling recovers by itself.
+CONFLICT_GRACE_SECONDS = 300
+_conflict = {"since": 0.0, "last": 0.0, "reported": False}
+
+
+class _HideConflicts(logging.Filter):
+    """The library logs every conflict as an error; _on_conflict reports them once."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "Conflict: terminated by other getUpdates" not in record.getMessage()
+
+
+for _name in ("telegram.ext.Updater", "telegram.ext._updater"):
+    logging.getLogger(_name).addFilter(_HideConflicts())
+
+
+async def _on_conflict(err: Conflict, bot: Bot) -> None:
+    if "webhook" in str(err).lower():
+        log.warning("A Telegram webhook blocks polling; removing it.")
+        await _clear_webhook_for_polling(bot)
+        return
+    now = time.monotonic()
+    if not _conflict["last"] or now - _conflict["last"] > CONFLICT_GRACE_SECONDS:
+        _conflict.update(since=now, reported=False)
+        log.info("Another copy of the Telegram bot is still polling. Normal for a few minutes "
+                 "after a deploy, while the old server shuts down.")
+    _conflict["last"] = now
+    if not _conflict["reported"] and now - _conflict["since"] >= CONFLICT_GRACE_SECONDS:
+        _conflict["reported"] = True
+        log.error(
+            "Another copy of this Telegram bot has been running for over %d minutes with the same "
+            "token, so messages are split between the two. Stop the other copy: an old Render "
+            "service, or a computer running the bot.", CONFLICT_GRACE_SECONDS // 60,
+        )
 
 
 async def _post_init(application):
@@ -909,17 +945,7 @@ async def _post_init(application):
 async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     err = context.error
     if isinstance(err, Conflict):
-        global _conflict_count
-        _conflict_count += 1
-        if _conflict_count == 3:
-            log.error(
-                "Another copy of this Telegram bot is running with the same token (usually the "
-                "deployed Telegram worker), so only one of them gets messages. Stop the other "
-                "copy, or use a separate test bot via LOCAL_TELEGRAM_BOT_TOKEN in .env."
-            )
-        elif _conflict_count < 3:
-            log.warning("Telegram polling conflict (%s) — clearing webhook again.", err)
-            await _clear_webhook_for_polling(context.application.bot)
+        await _on_conflict(err, context.application.bot)
         return
     if isinstance(err, (TimedOut, NetworkError)):
         log.warning("Telegram network error (transient): %s", err)
