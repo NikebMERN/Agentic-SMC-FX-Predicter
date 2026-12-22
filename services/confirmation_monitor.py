@@ -165,11 +165,57 @@ def maybe_create_watch(*, user_id: int | None, review, result: dict) -> Confirma
         db.close()
 
 
+_RESULT_TEXT = {
+    "won": "Target hit before the stop. The trade was successful.",
+    "lost": "Stop hit before the target. The trade was not successful.",
+    "no_hit": "Neither the stop nor the target was hit in time.",
+    "running": "The trade is still running. The result is checked when its time is up.",
+    "not_tracked": "This setup was not saved as a trade, so it has no result.",
+}
+
+
+def trade_result(db, review_id: int | None) -> dict:
+    """Did the confirmed trade hit its target or its stop, and is it used for training?"""
+    from db.models import PredictionReview, SignalOutcome, TrainingRecord
+    if not review_id:
+        return {"status": "not_tracked", "text": _RESULT_TEXT["not_tracked"]}
+    review = db.query(PredictionReview).filter(PredictionReview.id == review_id).first()
+    if not review:
+        return {"status": "not_tracked", "text": _RESULT_TEXT["not_tracked"]}
+    so = db.query(SignalOutcome).filter(SignalOutcome.prediction_id == review_id).first()
+    outcome = (so.outcome if so else "") or ""
+    status = (
+        "won" if outcome.startswith("TP") else
+        "lost" if outcome.startswith("SL") else
+        "no_hit" if so else "running"
+    )
+    record = db.query(TrainingRecord).filter(TrainingRecord.prediction_id == review_id).first()
+    training = (
+        "used" if record and record.admin_status == "APPROVED" else
+        "rejected" if record and record.admin_status == "REJECTED" else
+        "waiting" if record else "saving" if so else "after_result"
+    )
+    return {
+        "status": status,
+        "text": _RESULT_TEXT[status],
+        "outcome": so.outcome if so else None,
+        "r_multiple": round(so.r_multiple, 2) if so and so.r_multiple is not None else None,
+        "hold_hours": round(so.hold_hours, 1) if so and so.hold_hours is not None else None,
+        "entry": review.entry_price,
+        "stop_loss": review.invalidation_price,
+        "take_profit": review.target_price,
+        "checked_at": so.verified_at.isoformat() if so and so.verified_at else None,
+        "result_due_at": review.evaluate_at.isoformat() if review.evaluate_at else None,
+        "training": training,
+    }
+
+
 def _serialize_watch(
     row: ConfirmationWatch,
     *,
     review: dict | None = None,
     deliveries: list[dict] | None = None,
+    result: dict | None = None,
 ) -> dict:
     snapshot = None
     if row.confirmed_snapshot_json:
@@ -202,6 +248,7 @@ def _serialize_watch(
             "pending" if row.status == "confirmed" else "not_applicable"
         ),
         "deliveries": deliveries or [],
+        "trade_result": result,
     }
 
 
@@ -237,7 +284,8 @@ def get_watch(user_id: int, watch_id: int) -> dict | None:
                     (r for r in list_reviews(user_id=user_id, limit=200) if r["id"] == row.confirmed_review_id),
                     None,
                 )
-        return _serialize_watch(row, review=review, deliveries=deliveries)
+        result = trade_result(db, row.confirmed_review_id) if row.status == "confirmed" else None
+        return _serialize_watch(row, review=review, deliveries=deliveries, result=result)
     finally:
         db.close()
 
@@ -406,6 +454,7 @@ def scan_watches(*, force: bool = False) -> int:
                     payload=_confirmation_payload(row, result),
                 )
                 db.commit()
+                _record_confirmed_review(row.id)  # the trade: its result feeds training
                 process_pending()
                 notified += 1
                 log.info("Confirmation watch #%s confirmed as %s", row.id, action)
@@ -420,57 +469,52 @@ def scan_watches(*, force: bool = False) -> int:
     return notified
 
 
-def materialize_review(user_id: int, watch_id: int) -> tuple[bool, str, dict | None]:
+def _record_confirmed_review(watch_id: int) -> int | None:
+    """Save the confirmed setup as the user's trade, so its stop/target result is checked
+    and it becomes training data. Returns the review id; safe to call twice.
+
+    The review is written in its own transaction and linked in a new session afterwards:
+    a session that read the watch before the review existed may not see it (TiDB checks
+    the foreign key against that older view), which made the link fail."""
     db = SessionLocal()
     try:
-        row = (
-            db.query(ConfirmationWatch)
-            .filter(ConfirmationWatch.id == watch_id, ConfirmationWatch.user_id == user_id)
-            .first()
-        )
-        if not row:
-            return False, "Confirmation watch not found", None
-        if row.status != "confirmed":
-            return False, "Setup has not confirmed yet", None
+        row = db.query(ConfirmationWatch).filter(ConfirmationWatch.id == watch_id).first()
+        if not row or row.status != "confirmed" or not row.confirmed_snapshot_json:
+            return None
         if row.confirmed_review_id:
-            reviews = list_reviews(user_id=user_id, limit=200)
-            review = next((r for r in reviews if r["id"] == row.confirmed_review_id), None)
-            if review:
-                return True, "Review ready", get_watch(user_id, watch_id)
+            return row.confirmed_review_id
+        user_id, horizon = row.user_id, row.horizon or "intraday"
+        result = json.loads(row.confirmed_snapshot_json)
     finally:
         db.close()
+
+    review = record_prediction_from_result(
+        user_id=user_id, result=result, horizon=horizon, source="confirmation",
+    )
+    if not review:
+        return None
 
     db = SessionLocal()
     try:
-        row = (
-            db.query(ConfirmationWatch)
-            .filter(ConfirmationWatch.id == watch_id, ConfirmationWatch.user_id == user_id)
-            .first()
-        )
-        if not row or not row.confirmed_snapshot_json:
-            return False, "Confirmed snapshot missing", None
-        result = json.loads(row.confirmed_snapshot_json)
-        review = record_prediction_from_result(
-            user_id=user_id,
-            result=result,
-            horizon=row.horizon or "intraday",
-            source="confirmation",
-        )
-        if not review:
-            return False, "Could not create review", None
+        row = db.query(ConfirmationWatch).filter(ConfirmationWatch.id == watch_id).first()
+        if not row:
+            return None
+        if row.confirmed_review_id:  # another request linked one first
+            return row.confirmed_review_id
         row.confirmed_review_id = review.id
         row.updated_at = datetime.utcnow()
         db.commit()
-        return True, "Review ready", get_watch(user_id, watch_id)
+        return review.id
     except Exception:
-        log.exception("materialize_review failed for watch %s", watch_id)
+        log.exception("Could not link review %s to confirmation watch %s", review.id, watch_id)
         db.rollback()
-        return False, "Could not create review", None
+        return None
     finally:
         db.close()
 
 
-def analyze_fresh(user_id: int, watch_id: int) -> tuple[bool, str, dict | None]:
+def materialize_review(user_id: int, watch_id: int) -> tuple[bool, str, dict | None]:
+    """Make sure the confirmed setup has its trade record (older watches may not)."""
     db = SessionLocal()
     try:
         row = (
@@ -482,52 +526,13 @@ def analyze_fresh(user_id: int, watch_id: int) -> tuple[bool, str, dict | None]:
             return False, "Confirmation watch not found", None
         if row.status != "confirmed":
             return False, "Setup has not confirmed yet", None
+        if not row.confirmed_snapshot_json:
+            return False, "Confirmed snapshot missing", None
     finally:
         db.close()
-
-    from services.user_access import decrement_quota, increment_quota
-
-    ok, quota_msg = decrement_quota(user_id)
-    if not ok:
-        return False, quota_msg, None
-
-    db = SessionLocal()
-    try:
-        row = (
-            db.query(ConfirmationWatch)
-            .filter(ConfirmationWatch.id == watch_id, ConfirmationWatch.user_id == user_id)
-            .first()
-        )
-        if not row:
-            increment_quota(user_id)
-            return False, "Confirmation watch not found", None
-        result = _run_predict(row)
-        review = record_prediction_from_result(
-            user_id=user_id,
-            result=result,
-            horizon=row.horizon or "intraday",
-            source="confirmation_analyze",
-        )
-        if not review:
-            increment_quota(user_id)
-            return False, "Analysis failed", None
-        row.confirmed_review_id = review.id
-        row.confirmed_snapshot_json = json.dumps(_trim_snapshot(result), default=str)
-        decision = result.get("decision") or {}
-        row.confirmed_action = decision.get("action")
-        row.confirmation_reason = extract_confirmation_reason(decision)
-        row.updated_at = datetime.utcnow()
-        db.commit()
-        payload = get_watch(user_id, watch_id) or {}
-        payload["analyze_result"] = result
-        payload["quota"] = quota_msg
-        return True, "Analysis complete", payload
-    except Exception as exc:
-        increment_quota(user_id)
-        log.exception("analyze_fresh failed for watch %s", watch_id)
-        return False, str(exc), None
-    finally:
-        db.close()
+    if not _record_confirmed_review(watch_id):
+        return False, "Could not create review", None
+    return True, "Review ready", get_watch(user_id, watch_id)
 
 
 def list_watches(user_id: int, limit: int = 30) -> list[dict]:

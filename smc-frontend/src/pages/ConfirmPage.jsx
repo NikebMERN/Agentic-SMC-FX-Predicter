@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import { api } from "../api/client.js";
-import { useAuth } from "../context/auth.js";
 import ApprovedRoute from "../components/ApprovedRoute.jsx";
 import AnalysisChart from "../components/AnalysisChart.jsx";
 import TradeEntryFeedback from "../components/TradeEntryFeedback.jsx";
 import ReadyMark from "../components/ReadyMark.jsx";
-import { confirmSpend, quotaChanged } from "../components/SpendConfirm.jsx";
 import { isTradeAction } from "../utils/tradeActions.js";
 
 const ACTION_COLOR = {
@@ -103,38 +101,80 @@ function DecisionSummary({ result, waitReason, confirmationReason }) {
   );
 }
 
+const RESULT_STYLE = {
+  won: { box: "border-green-600/70 bg-green-950/30", title: "text-green-300", label: "Trade successful" },
+  lost: { box: "border-red-700/70 bg-red-950/30", title: "text-red-300", label: "Trade not successful" },
+  no_hit: { box: "border-slate-600 bg-slate-900", title: "text-slate-200", label: "No result: neither level hit" },
+  running: { box: "border-sky-800/70 bg-sky-950/20", title: "text-sky-300", label: "Trade running" },
+  not_tracked: { box: "border-slate-700 bg-slate-900", title: "text-slate-300", label: "Not tracked" },
+};
+
+const TRAINING_TEXT = {
+  used: "This result is used to train the AI.",
+  waiting: "This result is saved and waiting to be approved for training.",
+  rejected: "This result was left out of training (it did not pass the quality checks).",
+  saving: "This result is being saved as training data for the AI.",
+  after_result: "Once the result is known it is saved as training data for the AI.",
+};
+
+function when(iso) {
+  return iso ? new Date(iso).toLocaleString() : null;
+}
+
+function TradeResult({ result }) {
+  if (!result) return null;
+  const style = RESULT_STYLE[result.status] || RESULT_STYLE.not_tracked;
+  return (
+    <div className={`mb-3 rounded-lg border-2 p-4 ${style.box}`}>
+      <p className="text-xs uppercase tracking-wide text-slate-400">Trade result</p>
+      <p className={`mt-1 text-lg font-semibold ${style.title}`}>{style.label}</p>
+      <p className="mt-1 text-sm text-slate-300">{result.text}</p>
+      {(result.status === "won" || result.status === "lost" || result.status === "no_hit") && (
+        <p className="mt-2 text-xs text-slate-400">
+          {result.r_multiple != null && <>Result: {result.r_multiple > 0 ? "+" : ""}{result.r_multiple}R · </>}
+          {result.hold_hours != null && <>held {result.hold_hours} h · </>}
+          checked {when(result.checked_at)}
+        </p>
+      )}
+      {result.status === "running" && result.result_due_at && (
+        <p className="mt-2 text-xs text-slate-400">Result expected by {when(result.result_due_at)}.</p>
+      )}
+      {result.status !== "not_tracked" && (
+        <p className="mt-2 text-xs text-slate-400">{TRAINING_TEXT[result.training] || ""}</p>
+      )}
+    </div>
+  );
+}
+
 export default function ConfirmPage() {
   const { id } = useParams();
-  const navigate = useNavigate();
-  const { setProfile } = useAuth();
   const [watch, setWatch] = useState(null);
-  const [step, setStep] = useState("prompt");
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [tradeError, setTradeError] = useState("");
-  const [result, setResult] = useState(null);
-  const [tradeEntryReview, setTradeEntryReview] = useState(null);
   const [tradeEntryBusy, setTradeEntryBusy] = useState(false);
+  const [tradeEntryReview, setTradeEntryReview] = useState(null);
 
   const loadWatch = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const data = await api(`/my/confirmations/${id}`);
-      setWatch(data);
-      if (data.status !== "confirmed") {
-        setStep("waiting");
-      } else if (data.review?.id) {
-        setStep("ready");
-        setResult(data.snapshot || data.analyze_result || null);
-        if (isTradeAction(data.review.predicted_action)) {
-          setTradeEntryReview({
-            id: data.review.id,
-            can_record_trade_entry: data.review.can_record_trade_entry,
-            user_trade_entry: data.review.user_trade_entry,
-          });
+      let data = await api(`/my/confirmations/${id}`);
+      // Older confirmed setups may not have their trade record yet: create it (free).
+      if (data.status === "confirmed" && !data.confirmed_review_id) {
+        try {
+          data = await api(`/my/confirmations/${id}/materialize`, { method: "POST" });
+        } catch {
+          /* show the setup anyway */
         }
+      }
+      setWatch(data);
+      if (data.review && isTradeAction(data.review.predicted_action)) {
+        setTradeEntryReview({
+          id: data.review.id,
+          can_record_trade_entry: data.review.can_record_trade_entry,
+          user_trade_entry: data.review.user_trade_entry,
+        });
       }
     } catch (err) {
       setError(err.message || "Could not load confirmation.");
@@ -146,64 +186,6 @@ export default function ConfirmPage() {
   useEffect(() => {
     loadWatch();
   }, [loadWatch]);
-
-  async function skipAnalyze() {
-    setBusy(true);
-    setError("");
-    try {
-      const data = await api(`/my/confirmations/${id}/materialize`, { method: "POST" });
-      setWatch(data);
-      setResult(data.snapshot);
-      setStep("ready");
-      if (data.review && isTradeAction(data.review.predicted_action)) {
-        setTradeEntryReview({
-          id: data.review.id,
-          can_record_trade_entry: data.review.can_record_trade_entry,
-          user_trade_entry: data.review.user_trade_entry,
-        });
-      }
-    } catch (err) {
-      setError(err.message || "Could not load setup.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function runFreshAnalyze() {
-    if (!(await confirmSpend({
-      cost: 1,
-      action: `Fresh analysis of ${watch?.symbol || "this setup"}`,
-      detail: "Re-runs the full analysis now instead of waiting for the next automatic check (those are free).",
-    }))) return;
-    setBusy(true);
-    setError("");
-    try {
-      const data = await api(`/my/confirmations/${id}/analyze`, { method: "POST" });
-      quotaChanged();
-      setWatch(data);
-      setResult(data.analyze_result || data.snapshot);
-      setStep("ready");
-      if (data.review && isTradeAction(data.review.predicted_action)) {
-        setTradeEntryReview({
-          id: data.review.id,
-          can_record_trade_entry: data.review.can_record_trade_entry,
-          user_trade_entry: data.review.user_trade_entry,
-        });
-      }
-      if (data.quota) {
-        const me = await api("/me");
-        setProfile(me);
-      }
-    } catch (err) {
-      if (err.body?.code === "disclosure_required") {
-        navigate("/predict", { state: { fromConfirm: id } });
-      } else {
-        setError(err.message || "Analysis failed.");
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
 
   async function submitTradeEntry(reviewId, feedback, entry = null) {
     setTradeEntryBusy(true);
@@ -223,6 +205,8 @@ export default function ConfirmPage() {
     }
   }
 
+  const confirmed = watch?.status === "confirmed";
+
   return (
     <ApprovedRoute>
       <div className="mx-auto max-w-3xl px-4 py-8">
@@ -240,7 +224,7 @@ export default function ConfirmPage() {
           <div className="rounded-lg border border-slate-700 bg-slate-900 p-4">
             <ReadyMark confirmation={{ status: "expired" }} size="lg" />
             <p className="mt-2 text-sm text-slate-300">
-              {watch.symbol} never confirmed before the watch ran out. Do not enter it; run a fresh analysis instead.
+              {watch.symbol} never confirmed before the watch ran out. Do not enter it.
             </p>
           </div>
         )}
@@ -258,66 +242,29 @@ export default function ConfirmPage() {
           </div>
         )}
 
-        {!loading && watch?.status === "confirmed" && step === "prompt" && (
-          <div className="rounded-lg border-2 border-green-600/70 bg-green-950/20 p-4">
-            <ReadyMark
-              confirmation={{ status: "confirmed", confirmed_action: watch.confirmed_action }}
-              size="lg"
-              showLink={false}
-            />
-            <p className="mt-2 font-medium text-green-200">
-              {watch.symbol} {watch.confirmed_action}: the setup you were waiting for has confirmed.
-            </p>
-            <p className="mt-2 text-sm text-slate-300">
-              You were waiting for: {watch.wait_reason}
-            </p>
-            <p className="mt-1 text-sm text-green-300">{watch.confirmation_reason}</p>
-            <p className="mt-4 text-sm text-slate-400">
-              Would you like a fresh analysis before you decide whether to enter?
-            </p>
-            <div className="mt-4 flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={runFreshAnalyze}
-                className="rounded bg-sky-600 px-4 py-2 text-sm text-white hover:bg-sky-500 disabled:opacity-50"
-              >
-                {busy ? "Analyzing…" : "Yes — run fresh analysis"}
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={skipAnalyze}
-                className="rounded border border-slate-600 px-4 py-2 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50"
-              >
-                No — show confirmed setup
-              </button>
-            </div>
-          </div>
-        )}
-
-        {!loading && step === "ready" && result && (
+        {!loading && confirmed && (
           <>
-            {watch?.status === "confirmed" && (
-              <div className="mb-3">
-                <ReadyMark
-                  confirmation={{ status: "confirmed", confirmed_action: watch.confirmed_action }}
-                  size="lg"
-                  showLink={false}
-                />
-              </div>
-            )}
+            <div className="mb-3">
+              <ReadyMark
+                confirmation={{ status: "confirmed", confirmed_action: watch.confirmed_action }}
+                size="lg"
+                showLink={false}
+              />
+            </div>
+            <TradeResult result={watch.trade_result} />
             {tradeError && <p className="mb-2 text-sm text-red-400">{tradeError}</p>}
-            {tradeEntryReview && (
+            {tradeEntryReview && watch.trade_result?.status === "running" && (
               <div className="mb-3">
                 <TradeEntryFeedback review={tradeEntryReview} busy={tradeEntryBusy} onSubmit={submitTradeEntry} bar />
               </div>
             )}
-            <DecisionSummary
-              result={result}
-              waitReason={watch?.wait_reason}
-              confirmationReason={watch?.confirmation_reason}
-            />
+            {watch.snapshot && (
+              <DecisionSummary
+                result={watch.snapshot}
+                waitReason={watch.wait_reason}
+                confirmationReason={watch.confirmation_reason}
+              />
+            )}
           </>
         )}
       </div>

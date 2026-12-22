@@ -294,3 +294,69 @@ def test_analysis_result_carries_the_request_settings(monkeypatch):
     monkeypatch.setattr(pipeline, "_predict_locked", lambda *a, **k: {"symbol": "EURUSD"})
     out = pipeline.predict_symbol("EURUSD", min_confidence=40)
     assert out["request_options"] == {"min_confidence": 40, "timeframes": None}
+
+
+def test_confirmed_setup_is_saved_as_a_trade_and_reports_its_result(client, approved_user):
+    """When the setup confirms, its trade is saved at once (no button press), so its
+    stop/target result is checked and used for training; the page shows that result."""
+    from db.models import PredictionReview, SignalOutcome
+
+    review = record_prediction_from_result(user_id=approved_user["id"], result=_wait_result("NZDUSD"),
+                                           source="web")
+    db = SessionLocal()
+    try:
+        watch_id = db.query(ConfirmationWatch.id).filter(
+            ConfirmationWatch.source_review_id == review.id).scalar()
+    finally:
+        db.close()
+
+    with (
+        patch("services.confirmation_monitor._run_predict", return_value=_buy_result("NZDUSD")),
+        patch("services.notification_queue.notify_user", return_value=True),
+    ):
+        scan_watches(force=True)
+
+    db = SessionLocal()
+    try:
+        watch = db.query(ConfirmationWatch).filter(ConfirmationWatch.id == watch_id).first()
+        trade_id = watch.confirmed_review_id
+        assert trade_id
+        trade = db.query(PredictionReview).filter(PredictionReview.id == trade_id).first()
+        assert trade.user_id == approved_user["id"] and trade.predicted_action == "BUY_BIAS"
+    finally:
+        db.close()
+
+    body = client.get(f"/my/confirmations/{watch_id}", headers=approved_user["headers"]).get_json()
+    assert body["trade_result"]["status"] == "running"
+    assert body["trade_result"]["training"] == "after_result"
+
+    # Opening the page again (materialize) keeps the same trade.
+    again = client.post(f"/my/confirmations/{watch_id}/materialize", headers=approved_user["headers"])
+    assert again.get_json()["confirmed_review_id"] == trade_id
+
+    db = SessionLocal()
+    try:
+        db.add(SignalOutcome(prediction_id=trade_id, rule_direction="bullish", entry_price=1.101,
+                             outcome="TP_BEFORE_SL", r_multiple=2.2, hold_hours=3.5))
+        db.commit()
+    finally:
+        db.close()
+    result = client.get(f"/my/confirmations/{watch_id}",
+                        headers=approved_user["headers"]).get_json()["trade_result"]
+    assert result["status"] == "won" and result["r_multiple"] == 2.2
+
+    db = SessionLocal()
+    try:
+        db.query(SignalOutcome).filter(SignalOutcome.prediction_id == trade_id).update(
+            {"outcome": "SL_BEFORE_TP", "r_multiple": -1.0})
+        db.commit()
+    finally:
+        db.close()
+    result = client.get(f"/my/confirmations/{watch_id}",
+                        headers=approved_user["headers"]).get_json()["trade_result"]
+    assert result["status"] == "lost"
+
+
+def test_fresh_analysis_route_is_gone(client, approved_user):
+    res = client.post("/my/confirmations/1/analyze", headers=approved_user["headers"])
+    assert res.status_code in (404, 405)

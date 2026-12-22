@@ -827,23 +827,6 @@ def materialize_confirmation_watch(user_id, watch_id):
     return jsonify({"message": msg, **data})
 
 
-@app.route("/my/confirmations/<int:watch_id>/analyze", methods=["POST"])
-@approved_user_required
-def analyze_confirmation_watch(user_id, watch_id):
-    if not _user_has_disclosure(user_id):
-        return jsonify({
-            "error": "You must accept the risk disclosure before running predictions.",
-            "code": "disclosure_required",
-            "disclaimer": DISCLAIMER,
-        }), 403
-    from services.confirmation_monitor import analyze_fresh
-    ok, msg, data = analyze_fresh(user_id, watch_id)
-    if not ok:
-        code = 404 if "not found" in msg.lower() else 429 if "quota" in msg.lower() else 400
-        return jsonify({"error": msg}), code
-    return jsonify({"message": msg, **data})
-
-
 @app.route("/my/models", methods=["GET"])
 @token_required
 def my_models(user_id):
