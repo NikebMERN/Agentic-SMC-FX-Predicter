@@ -20,6 +20,7 @@ from utils.logger import get_logger
 log = get_logger("ml.train_model")
 
 MIN_SAMPLES = 50
+_unloadable: set[str] = set()
 
 
 def _base_rf():
@@ -30,6 +31,13 @@ def _base_rf():
         random_state=42,
         n_jobs=1,  # datasets are small: starting threads costs more than it saves
     )
+
+
+def _warn_unloadable(name: str, exc: Exception) -> None:
+    """Say once per process why a model type is skipped."""
+    if name not in _unloadable:
+        _unloadable.add(name)
+        log.warning("%s is installed but cannot load, training without it: %s", name, exc)
 
 
 def _try_lightgbm():
@@ -45,6 +53,9 @@ def _try_lightgbm():
         )
     except ImportError:
         return None
+    except Exception as exc:  # installed, but its native library cannot load
+        _warn_unloadable("LightGBM", exc)
+        return None
 
 
 def _try_xgboost():
@@ -59,6 +70,9 @@ def _try_xgboost():
             eval_metric="logloss",
         )
     except ImportError:
+        return None
+    except Exception as exc:  # installed, but its native library cannot load
+        _warn_unloadable("XGBoost", exc)
         return None
 
 
