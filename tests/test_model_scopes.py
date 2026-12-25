@@ -1,6 +1,7 @@
 """Currency / gold / combined models: pooling, short history, serving and live win rate."""
 import json
 import random
+import shutil
 from datetime import datetime, timedelta
 
 import pytest
@@ -167,6 +168,27 @@ def test_one_week_of_real_shaped_records_trains_fx_and_mix(client, admin_token, 
     assert live["win_rate"] > live["baseline_win_rate"]  # the label is learnable
     assert len(model_live._scores[fx]) == 60
     assert client.get(url).status_code == 401
+
+    # A deploy wipes the disk: the champion comes back from the database with the same answer.
+    import ml.model_registry as reg
+    from db.models import ModelFilePart
+    shutil.rmtree(reg.MODEL_ROOT)
+    assert predict_meta_quality(snap, "XAUUSD", INTERVAL) == (prob, mix)
+
+    # A champion that exists only as a row must not block a new model.
+    compared = {}
+    real_gate = nr.evaluate_promotion
+    monkeypatch.setattr(nr, "evaluate_promotion", lambda metrics, active, **kw: (
+        compared.update({len(metrics["trained_on_pairs"]): active}), real_gate(metrics, active, **kw))[1])
+    db = SessionLocal()
+    try:
+        db.query(ModelFilePart).filter(ModelFilePart.name.like(f"FX_{INTERVAL}/{fx}.%")).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+    shutil.rmtree(reg.MODEL_ROOT)
+    nr.run_retrain(run_type="MANUAL")
+    assert compared[len(FX)] is None and compared[len(FX) + 1]  # FX lost its files, MIX did not
 
 
 def test_retrain_scope_is_validated(client, admin_token, monkeypatch):

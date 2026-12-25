@@ -32,13 +32,12 @@ the API, worker, or scheduler. Do not use a Render disk as shared candle,
 dataset, screenshot, backup, or model storage.
 
 Candles and local `model/` paths are an ephemeral cache only. Champion /
-challenger bundles are written under `MODEL_ARTIFACT_DIR` and, when
-`ARTIFACT_S3_BUCKET` is configured, uploaded via `ml.artifact_store` so every
-API/worker instance can download the exact joblib + calibrator + meta JSON on
-first load. Without the bucket, nightly retrain still runs on the scheduler, but
-API replicas will fall back to rule-only confidence caps until a local file
-exists. Set the same bucket/credentials on `smartflow-api`, `smartflow-worker`,
-and `smartflow-scheduler`.
+challenger bundles are written under `MODEL_ARTIFACT_DIR` and stored in the
+database (`model_file_parts`, `ml.model_files`). Every API/worker instance
+restores the exact joblib + calibrator + meta JSON on first load. When
+`ARTIFACT_S3_BUCKET` is configured, the bucket is used instead: set the same
+bucket/credentials on `smartflow-api`, `smartflow-worker`, and
+`smartflow-scheduler`.
 
 ## Required environment configuration
 

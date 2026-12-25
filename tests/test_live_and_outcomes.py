@@ -155,4 +155,4 @@ def test_alembic_head_is_settings_text_migration():
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
-    assert ScriptDirectory.from_config(Config("alembic.ini")).get_current_head() == "016_training_run_status"
+    assert ScriptDirectory.from_config(Config("alembic.ini")).get_current_head() == "017_model_file_parts"

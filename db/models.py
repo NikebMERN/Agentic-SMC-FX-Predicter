@@ -7,8 +7,9 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from datetime import datetime
 from sqlalchemy import (  # type: ignore
     Column, Integer, String, Float, DateTime, Enum, ForeignKey, Boolean, Index,
-    UniqueConstraint, Text, false as sa_false,
+    LargeBinary, UniqueConstraint, Text, false as sa_false,
 )
+from sqlalchemy.dialects.mysql import MEDIUMBLOB  # type: ignore
 from sqlalchemy.orm import relationship  # type: ignore
 from db.session import Base
 
@@ -242,6 +243,19 @@ class ModelVersion(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
     __table_args__ = (Index('ix_model_versions_pair', 'symbol', 'interval', 'trading_style', 'status'),)
+
+
+class ModelFilePart(Base):
+    """One compressed piece of a trained model's file (ml/model_files.py)."""
+    __tablename__ = 'model_file_parts'
+    id = Column(Integer, primary_key=True)
+    name = Column(String(255), nullable=False)
+    part = Column(Integer, nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    data = Column(LargeBinary().with_variant(MEDIUMBLOB(), 'mysql'), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (UniqueConstraint('name', 'part', name='uq_model_file_part'),)
 
 
 class TrainingRun(Base):

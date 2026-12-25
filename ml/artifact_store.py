@@ -1,7 +1,7 @@
 """S3-compatible object storage for model artifacts (Render multi-instance).
 
-When ARTIFACT_S3_BUCKET is unset, operations are no-ops and the local
-filesystem remains the only store (fine for local/dev). On Render, set:
+When ARTIFACT_S3_BUCKET is unset, operations are no-ops and the files are kept
+in the database instead (ml/model_files.py). On Render, set:
 
   ARTIFACT_S3_BUCKET=your-bucket
   ARTIFACT_S3_ENDPOINT_URL=https://...   # optional (R2 / MinIO / Spaces)

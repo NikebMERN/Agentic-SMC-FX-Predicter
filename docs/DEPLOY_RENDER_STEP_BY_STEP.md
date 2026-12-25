@@ -174,5 +174,5 @@ Then by hand:
 - Health: `/readyz`, admin **Operations**, Render metrics. Add `SENTRY_DSN` for error alerts.
 - Deploys restart the service: the bot and monitors stop for the ~1 minute the restart takes.
 - Backups: TiDB Starter keeps automatic backups; export important data regularly.
-- Models retrained by the scheduler are stored inside the service and are lost on redeploy
-  unless `ARTIFACT_S3_BUCKET` (S3/R2) is set.
+- Trained models are stored in the database and restored after a redeploy. Setting
+  `ARTIFACT_S3_BUCKET` (S3/R2) stores them in that bucket instead.

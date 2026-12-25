@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from db.models import BacktestRun, PredictionReview, TrainingRecord, TrainingRun
 from db.session import SessionLocal
 from ml.backtest_model import run_walk_forward_backtest
+from ml.model_registry import load_bundle
 from ml.promotion_gate import evaluate_promotion
 from ml.recency import calculate_sample_weight
 from ml.train_model import available_model_types
@@ -643,7 +644,9 @@ def _train_pair_group(
 
     active = get_active_model(symbol, interval, style)
     active_metrics = None
-    if active and active.metrics_json:
+    # A champion whose files are gone cannot score anything, so it must not block a new one.
+    if active and active.metrics_json and load_bundle(
+            active.id, symbol=symbol, interval=interval, model_path=active.path or None):
         try:
             active_metrics = json.loads(active.metrics_json)
         except json.JSONDecodeError:

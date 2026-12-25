@@ -223,38 +223,44 @@ def load_champion_bundle(symbol: str, interval: str, version_id: int | str, mode
 
 
 def _sync_upload(paths: dict[str, str]) -> None:
-    try:
-        from ml.artifact_store import artifact_store_enabled, upload_files
-        if not artifact_store_enabled():
+    """Copy the files to the S3 bucket when one is configured, else to the database."""
+    files = list(dict.fromkeys(p for p in (
+        paths.get("model_path"),
+        paths.get("calibrator_path"),
+        paths.get("meta_path"),
+        paths.get("feature_names_path"),
+        paths.get("metrics_path"),
+    ) if p))
+    for attempt in range(2):
+        try:
+            from ml.artifact_store import artifact_store_enabled, upload_files
+            if artifact_store_enabled():
+                upload_files(files)
+            else:
+                from ml.model_files import save_files
+                save_files(files)
             return
-        files = [
-            paths.get("model_path"),
-            paths.get("calibrator_path"),
-            paths.get("meta_path"),
-            paths.get("feature_names_path"),
-            paths.get("metrics_path"),
-        ]
-        # Deduplicate while preserving order
-        seen = set()
-        unique = []
-        for path in files:
-            if path and path not in seen:
-                seen.add(path)
-                unique.append(path)
-        upload_files(unique)
-    except Exception:
-        # Never fail local save because remote sync failed — scheduler retries next run
-        from utils.logger import get_logger
-        get_logger("ml.model_registry").exception("Artifact upload failed")
+        except Exception:
+            # The model still works from this disk, but the next deploy would lose it.
+            from utils.logger import get_logger
+            get_logger("ml.model_registry").exception(
+                "Could not store the model files (attempt %s of 2)", attempt + 1)
 
 
 def _ensure_local_bundle(model_path: str | None, cal_path: str | None, meta_path: str | None) -> None:
+    files = [p for p in (model_path, cal_path, meta_path) if p]
+    if all(os.path.exists(p) for p in files):
+        return
     try:
-        from ml.artifact_store import ensure_local
-        ensure_local([p for p in (model_path, cal_path, meta_path) if p])
-    except Exception:
+        from ml.artifact_store import artifact_store_enabled, ensure_local
+        if artifact_store_enabled():
+            ensure_local(files)
+        else:
+            from ml.model_files import restore_files
+            restore_files(files)
+    except Exception as exc:
         from utils.logger import get_logger
-        get_logger("ml.model_registry").debug("Artifact ensure_local skipped", exc_info=True)
+        get_logger("ml.model_registry").warning("Could not restore the model files: %s", exc)
 
 
 def _atomic_dump(obj, path: str) -> None:
