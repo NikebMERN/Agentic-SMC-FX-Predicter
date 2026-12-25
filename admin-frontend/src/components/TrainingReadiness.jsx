@@ -8,7 +8,7 @@ const FIELDS = [
   ["min_total_records", "Approved records (whole dataset)"],
   ["min_markets", "Different markets"],
   ["min_styles", "Different trading styles"],
-  ["min_group_records", "Records per pair + timeframe + style (50+)"],
+  ["min_group_records", "Records per model (50+)"],
   ["walk_forward_train_days", "Walk-forward train window (days)"],
   ["walk_forward_test_days", "Walk-forward test window (days)"],
 ];
@@ -100,8 +100,8 @@ export default function TrainingReadiness({ refreshKey = 0, compact = false, onC
     auto.first_training || !data.can_train
       ? ["Approved records", data.eligible_records, req.min_total_records]
       : ["New records since the last training", auto.new_records, auto.retrain_every],
-    [`Records for the best pair${best ? ` (${best.symbol})` : ""}`, best?.records ?? 0, minGroup],
-    ["Days covered by that pair", Math.floor(best?.span_days ?? 0), req.min_group_span_days],
+    [`Records for the largest model${best ? ` (${best.scope_label})` : ""}`, best?.records ?? 0, minGroup],
+    ["Days covered by those records", Math.floor(best?.span_days ?? 0), req.min_group_span_days],
   ];
 
   return (
@@ -164,16 +164,16 @@ export default function TrainingReadiness({ refreshKey = 0, compact = false, onC
               <div className="max-h-64 overflow-auto rounded border border-[#30363d]">
                 <table className="w-full text-xs">
                   <thead className="sticky top-0 bg-[#161b22] text-left text-[#8b949e]">
-                    <tr><th className="p-2">Pair</th><th>Timeframe</th><th>Style</th><th>Records</th><th>Days</th><th>Wins</th><th>Status</th></tr>
+                    <tr><th className="p-2">Trained on</th><th>Timeframe</th><th>Style</th><th>Records</th><th>Days</th><th>Wins</th><th>Status</th></tr>
                   </thead>
                   <tbody>
                     {groups.map((g) => (
                       <tr key={`${g.symbol}-${g.interval}-${g.trading_style}`} className="border-t border-[#30363d]">
-                        <td className="p-2">{g.symbol}</td><td>{g.interval}</td><td>{g.trading_style}</td>
+                        <td className="p-2" title={Object.entries(g.pairs || {}).map(([p, n]) => `${p}: ${n}`).join(", ")}>{g.scope_label}</td><td>{g.interval}</td><td>{g.trading_style}</td>
                         <td>{g.records} / {minGroup}</td>
                         <td>{g.span_days} / {req.min_group_span_days}</td>
                         <td>{g.wins}</td>
-                        <td>{g.ready ? <span className="text-[#3fb950]">ready</span> : <span className="text-[#8b949e]">collecting</span>}</td>
+                        <td>{g.ready ? <span className="text-[#3fb950]">ready</span> : <span className="text-[#8b949e]">needs more: {g.missing.join(", ")}</span>}</td>
                       </tr>
                     ))}
                   </tbody>

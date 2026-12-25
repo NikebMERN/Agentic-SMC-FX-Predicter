@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client.js";
+import LiveWinRate from "../components/LiveWinRate.jsx";
 import PageAlerts from "../components/PageAlerts.jsx";
 import TrainingReadiness from "../components/TrainingReadiness.jsx";
 import { useRetrain } from "../hooks/useRetrain.js";
@@ -142,6 +143,7 @@ export default function MLOpsPage() {
       {tab === "overview" && (
         <div className="space-y-4">
           <TrainingReadiness refreshKey={readinessKey} />
+          <LiveWinRate refreshKey={readinessKey} />
           <div className="grid gap-3 md:grid-cols-4">
             {[
               ["Dataset size", monitoring.dataset_size || 0],
@@ -195,10 +197,10 @@ export default function MLOpsPage() {
       {tab === "models" && (
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
-            <thead className="text-[#8b949e]"><tr><th className="pb-2">ID</th><th>Market</th><th>Status</th><th>Precision</th><th>Recall</th><th>F1</th><th>PF</th><th>Expectancy</th><th>Sharpe</th><th>Max DD</th><th /></tr></thead>
+            <thead className="text-[#8b949e]"><tr><th className="pb-2">Name</th><th>Trained on</th><th>Status</th><th>Precision</th><th>Recall</th><th>F1</th><th>PF</th><th>Expectancy</th><th>Sharpe</th><th>Max DD</th><th /></tr></thead>
             <tbody>{data.versions.map((row) => (
               <tr key={row.id} className="border-t border-[#30363d]">
-                <td className="py-2">{row.id}</td><td>{row.symbol} · {row.interval} · {row.trading_style}</td><td>{statusLabel(row)}</td>
+                <td className="py-2">{row.name}</td><td>{row.market_label} · {row.interval} · {row.trading_style}</td><td>{statusLabel(row)}</td>
                 <td>{metric(row.precision)}</td><td>{metric(row.recall)}</td><td>{metric(row.f1)}</td>
                 <td>{metric(row.metrics?.profit_factor, 2)}</td><td>{metric(row.metrics?.expectancy)}</td>
                 <td>{metric(row.metrics?.sharpe_ratio, 2)}</td><td>{metric(row.metrics?.max_drawdown, 2)}</td>

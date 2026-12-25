@@ -64,7 +64,7 @@ function ModelPicker({ prefs, set }) {
                 const v = g.versions.find((x) => String(x.id) === chosen);
                 return (
                   <label key={g.key} className="block rounded-lg border border-slate-800 p-3 text-sm">
-                    <span className="font-medium text-slate-100">{g.symbol}</span>
+                    <span className="font-medium text-slate-100">{g.label || g.symbol}</span>
                     <span className="ml-2 text-xs text-slate-400">{g.interval} · {g.trading_style}</span>
                     <select
                       value={chosen}

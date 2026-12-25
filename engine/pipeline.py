@@ -338,6 +338,7 @@ def _predict_locked(
         ml_probability, model_version_id = predict_with_version(
             pinned_version, meta_features, symbol, interval, style,
         )
+        has_active_model = model_version_id is not None
         if model_version_id is None:
             progress("ml_gate", f"Your chosen model #{pinned_version} is unavailable; using the latest model")
     if ml_mode == "active" and model_version_id is None:

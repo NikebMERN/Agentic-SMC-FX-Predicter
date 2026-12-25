@@ -145,7 +145,7 @@ def record_prediction_from_result(
 
 
 def _score_challenger_shadow(result: dict) -> None:
-    from services.ml_service import get_challenger_model
+    from services.ml_service import resolve_challenger_model
     from ml.model_registry import load_bundle
     from ml.predict_quality import predict_quality
     from schemas.meta_feature_schema import MetaFeatureSnapshot
@@ -153,7 +153,7 @@ def _score_challenger_shadow(result: dict) -> None:
     symbol = result.get("symbol", "")
     interval = result.get("interval", "5min")
     style = result.get("trading_style", "intraday")
-    challenger = get_challenger_model(symbol, interval, style)
+    challenger = resolve_challenger_model(symbol, interval, style)
     if not challenger:
         return
     bundle = load_bundle(

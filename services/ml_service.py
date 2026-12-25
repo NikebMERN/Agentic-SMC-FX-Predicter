@@ -19,6 +19,13 @@ from ml.model_registry import (
     save_bundle,
 )
 from ml.predict_quality import predict_quality
+from ml.scopes import (
+    SCOPE_LABEL,
+    default_model_name,
+    model_label,
+    scope_of_model,
+    serving_symbols,
+)
 from schemas.meta_feature_schema import MetaFeatureSnapshot
 from utils.logger import get_logger
 
@@ -30,7 +37,8 @@ def get_active_model(
     interval: str,
     trading_style: str = "intraday",
 ) -> ModelVersion | None:
-    """Return the current champion for the pair/style."""
+    """Champion stored under exactly this symbol (a pair, or FX / XAUUSD / ALL).
+    For the model that scores a pair, use resolve_active_model."""
     db = SessionLocal()
     try:
         return (
@@ -52,6 +60,24 @@ def get_active_model(
         )
     finally:
         db.close()
+
+
+def resolve_active_model(symbol: str, interval: str, trading_style: str = "intraday") -> ModelVersion | None:
+    """The champion that scores this pair: its own, else its market's (currencies or
+    gold), else the combined one."""
+    for candidate in serving_symbols(symbol):
+        row = get_active_model(candidate, interval, trading_style)
+        if row:
+            return row
+    return None
+
+
+def resolve_challenger_model(symbol: str, interval: str, trading_style: str = "intraday") -> ModelVersion | None:
+    for candidate in serving_symbols(symbol):
+        row = get_challenger_model(candidate, interval, trading_style)
+        if row:
+            return row
+    return None
 
 
 def get_challenger_model(
@@ -77,7 +103,7 @@ def get_challenger_model(
 
 
 def load_active_bundle(symbol: str, interval: str, trading_style: str = "intraday") -> dict | None:
-    row = get_active_model(symbol, interval, trading_style)
+    row = resolve_active_model(symbol, interval, trading_style)
     if not row:
         return None
     bundle = load_bundle(row.id, symbol=row.symbol, interval=row.interval, model_path=row.path or None)
@@ -118,9 +144,11 @@ def model_choice_for(user_id: int | None, symbol: str, interval: str, trading_st
     if mode == "rules":
         return "rules", None
     if mode == "pinned":
-        vid = (prefs.get("model_pins") or {}).get(f"{symbol.upper()}|{interval}|{trading_style}")
-        if vid:
-            return "pinned", int(vid)
+        pins = prefs.get("model_pins") or {}
+        for candidate in serving_symbols(symbol):
+            vid = pins.get(f"{candidate}|{interval}|{trading_style}")
+            if vid:
+                return "pinned", int(vid)
     return "latest", None
 
 
@@ -132,13 +160,14 @@ def predict_with_version(
     trading_style: str = "intraday",
 ) -> tuple[float | None, int | None]:
     """Score with one specific model version (a user's pinned choice). (None, None) when it
-    is not a model of this pair/timeframe/style or its files are gone."""
+    cannot score this pair/timeframe/style or its files are gone."""
     db = SessionLocal()
     try:
         row = db.query(ModelVersion).filter(ModelVersion.id == version_id).first()
     finally:
         db.close()
-    if not row or (row.symbol, row.interval, row.trading_style) != (symbol.upper(), interval, trading_style):
+    if (not row or row.symbol not in serving_symbols(symbol)
+            or (row.interval, row.trading_style) != (interval, trading_style)):
         return None, None
     try:
         bundle = load_bundle(row.id, symbol=row.symbol, interval=row.interval, model_path=row.path or None)
@@ -161,12 +190,12 @@ def list_models_for_users() -> list[dict]:
     groups: dict[str, dict] = {}
     for r in rows:
         key = f"{r.symbol}|{r.interval}|{r.trading_style}"
-        g = groups.setdefault(key, {"key": key, "symbol": r.symbol, "interval": r.interval,
+        g = groups.setdefault(key, {"key": key, "symbol": r.symbol, "label": model_label(r.symbol), "interval": r.interval,
                                     "trading_style": r.trading_style, "versions": []})
         status = normalize_status(r.status)
         g["versions"].append({
             "id": r.id,
-            "name": r.display_name or f"{r.symbol} {r.interval} v{r.id}",
+            "name": r.display_name or default_model_name(r.id, r.symbol),
             "model_type": r.model_type,
             "status": status,
             "is_champion": status in CHAMPION_STATUSES or bool(r.is_active),
@@ -193,6 +222,7 @@ def save_candidate_version(
     training_data_end: datetime | None = None,
     status: str = STATUS_CHALLENGER,
     feature_baseline: dict | None = None,
+    feature_baseline_by_symbol: dict | None = None,
 ) -> ModelVersion | None:
     status = normalize_status(status)
     if status == STATUS_CHAMPION:
@@ -227,7 +257,7 @@ def save_candidate_version(
         db.add(row)
         db.commit()
         db.refresh(row)
-        row.display_name = _default_display_name(row.id)
+        row.display_name = default_model_name(row.id, row.symbol)
 
         paths = save_bundle(
             row.id,
@@ -249,6 +279,7 @@ def save_candidate_version(
                 "rule_engine_version": row.rule_engine_version,
                 "status": status,
                 "feature_baseline": feature_baseline or {},
+                "feature_baseline_by_symbol": feature_baseline_by_symbol or {},
             },
         )
         row.path = paths["model_path"]
@@ -316,8 +347,14 @@ def promote_version(version_id: int) -> bool:
         )
         # Re-enable trading only after a passing promotion
         try:
-            from services.drift_monitor import unpause_pair
+            from services.drift_monitor import get_paused_pairs, unpause_pair
             unpause_pair(symbol, interval, style)
+            for key in list(get_paused_pairs()):  # pairs a pooled model now scores
+                pair, _, rest = key.partition("|")
+                if rest == f"{interval}|{style}":
+                    serving = resolve_active_model(pair, interval, style)
+                    if serving and serving.id == version_id:
+                        unpause_pair(pair, interval, style)
         except Exception:
             log.debug("Unpause after promote skipped", exc_info=True)
         return True
@@ -391,8 +428,11 @@ def _serialize_version(row: ModelVersion) -> dict:
     status = normalize_status(row.status)
     return {
         "id": row.id,
-        "name": row.display_name or _default_display_name(row.id),
+        "name": row.display_name or default_model_name(row.id, row.symbol),
         "symbol": row.symbol,
+        "scope": scope_of_model(row.symbol),
+        "scope_label": SCOPE_LABEL[scope_of_model(row.symbol)],
+        "market_label": model_label(row.symbol),
         "interval": row.interval,
         "trading_style": row.trading_style,
         "model_type": row.model_type,
@@ -415,8 +455,3 @@ def _serialize_version(row: ModelVersion) -> dict:
         "metrics": metrics,
         "git_hash": metrics.get("git_hash"),
     }
-
-
-def _default_display_name(version_id: int) -> str:
-    position = max(int(version_id) - 1, 0)
-    return f"Model {position // 10 + 1}.{position % 10}"

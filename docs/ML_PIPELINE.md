@@ -22,6 +22,23 @@ Training mode (`services/training_autopilot.py`): in automatic mode (default) th
 15-minute check approves clean, market-verified records and retrains after 50 new ones, or
 after 7 days if any arrived, at most once a day. In manual mode the admin does both.
 
+One model per market group, timeframe and style (`ml/scopes.py`), because single pairs
+collect too few setups. The name shows what a model learned from:
+
+| Prefix | Trained on | Stored as | Used for |
+| --- | --- | --- | --- |
+| `FX-` | currency pairs only | `FX` | currency pairs |
+| `XAU-` | gold only | `XAUUSD` | gold |
+| `MIX-` | currencies and gold | `ALL` | either, when its own model has no champion |
+
+Walk-forward uses 45-day training and 7-day test windows. While the history is shorter
+than that (but at least 5 days), it trains on the older records and tests on the newer
+ones in up to four steps. The promotion gate is the same in both cases.
+
+Live win rate (`services/model_live.py`, Models page): each model scores every setup made
+after its training data ended; the win rate counts the ones it accepts (P(win) of 0.6 or
+more), next to the win rate of all setups.
+
 Retraining requires minimum sample volume, multiple markets and strategies,
 and sufficient quality. Candidate and active models are compared with win
 rate, profit factor, expectancy, drawdown, precision, recall, F1 and Sharpe.

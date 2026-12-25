@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections import Counter
 from datetime import datetime, timedelta
 
 
@@ -13,6 +14,16 @@ from ml.backtest_model import run_walk_forward_backtest
 from ml.promotion_gate import evaluate_promotion
 from ml.recency import calculate_sample_weight
 from ml.train_model import available_model_types
+from ml.scopes import (
+    BOTH,
+    MIN_BOTH_SIDE_RECORDS,
+    SCOPE_LABEL,
+    SCOPE_SYMBOL,
+    SCOPES,
+    market_of,
+    scope_of_model,
+    scopes_for_pairs,
+)
 from services.ml_service import (
     get_active_model,
     promote_version,
@@ -21,7 +32,6 @@ from services.ml_service import (
 )
 from services.pair_performance import aggregate_pair_performance
 from utils import settings
-from utils.config import SUPPORTED_PAIRS
 from utils.logger import get_logger
 
 log = get_logger("services.nightly_retrain")
@@ -98,21 +108,22 @@ def _int_setting(key: str, default: int) -> int:
 def training_requirements() -> dict:
     """What a retrain needs before it trains anything (admin-tunable settings)."""
     from ml.promotion_gate import get_promotion_gate
-    from ml.walk_forward import walk_forward_params
+    from ml.walk_forward import MIN_HISTORY_DAYS, walk_forward_params
 
-    train_days, test_days, _step, embargo_days = walk_forward_params()
+    train_days, test_days, _step, _embargo = walk_forward_params()
     gate = get_promotion_gate()
     return {
         # whole approved dataset
         "min_total_records": _int_setting("ml_min_training_records", DEFAULT_REQUIREMENTS["ml_min_training_records"]),
         "min_markets": _int_setting("ml_min_training_markets", DEFAULT_REQUIREMENTS["ml_min_training_markets"]),
         "min_styles": _int_setting("ml_min_training_styles", DEFAULT_REQUIREMENTS["ml_min_training_styles"]),
-        # one model = one pair + timeframe + trading style
+        # one model = one scope (currencies, gold, both) + timeframe + trading style
         "min_group_records": _int_setting("ml_min_group_records", DEFAULT_REQUIREMENTS["ml_min_group_records"]),
         # walk-forward: one training window must hold this many, the test window after it 3+
         "min_train_window_records": TRAIN_WINDOW_MIN_RECORDS,
         "min_test_window_records": TEST_WINDOW_MIN_RECORDS,
-        "min_group_span_days": int(train_days + test_days + embargo_days + 0.999),
+        "min_group_span_days": MIN_HISTORY_DAYS,
+        "min_both_side_records": MIN_BOTH_SIDE_RECORDS,
         "walk_forward_train_days": train_days,
         "walk_forward_test_days": test_days,
         # auto-promotion to champion (gate)
@@ -125,6 +136,7 @@ def _load_training_records() -> list[dict]:
     db = SessionLocal()
     try:
         from sqlalchemy.orm import joinedload
+        from ml.feature_schema import training_features
         from services.training_collector import REASON_SIGNAL
         from services.training_service import training_eligible_filters
         rows = (
@@ -169,9 +181,9 @@ def _load_training_records() -> list[dict]:
             is_shadow = bool(getattr(review, "is_shadow", False))
             meta = feats.get("meta_features") or feats
             if isinstance(meta, dict) and len(meta) >= 8:
-                feature_dict = {k: v for k, v in meta.items() if k not in ("schema_version", "symbol")}
+                feature_dict = training_features(meta)
             else:
-                feature_dict = {k: v for k, v in feats.items() if isinstance(v, (int, float, bool))}
+                feature_dict = training_features(feats)
             if len(feature_dict) < 5:
                 continue
             base_weight = calculate_sample_weight(row.created_at or datetime.utcnow())
@@ -199,50 +211,73 @@ def _load_training_records() -> list[dict]:
 
 
 def _group_records(records: list[dict]) -> dict[tuple, list[dict]]:
+    """One group per model. Every record counts for its own market and for "both"."""
     groups: dict[tuple, list] = {}
     for rec in records:
-        key = (rec["symbol"], rec["interval"], rec["trading_style"])
-        groups.setdefault(key, []).append(rec)
-    return groups
+        for scope in (market_of(rec["symbol"]), BOTH):
+            key = (SCOPE_SYMBOL[scope], rec["interval"], rec["trading_style"])
+            groups.setdefault(key, []).append(rec)
+    # "both" with one side only would be a copy of that side's model
+    return {k: g for k, g in groups.items()
+            if k[0] != SCOPE_SYMBOL[BOTH] or len({market_of(r["symbol"]) for r in g}) == 2}
+
+
+def _group_name(symbol: str, interval: str, style: str) -> str:
+    return f"{SCOPE_LABEL[scope_of_model(symbol)]} {interval} {style}"
 
 
 def _best_window(dates: list) -> tuple[int, int, bool]:
-    """Walk-forward windows over these dates: (most train records, test records, trainable)."""
-    from ml.walk_forward import generate_windows
+    """The walk-forward window with the most records: (train, test, short history).
+    (0, 0, False) when no window has enough."""
+    from ml.walk_forward import count_records, windows_for_dates
 
-    if len(dates) < 2:
-        return len(dates), 0, False
-    ordered = sorted(dates)
-    best_train, best_test, ok = 0, 0, False
-    for win in generate_windows(ordered[0], ordered[-1]):
-        n_train = sum(1 for d in ordered if win.train_start <= d < win.train_end)
-        n_test = sum(1 for d in ordered if win.test_start <= d < win.test_end)
-        if n_train >= TRAIN_WINDOW_MIN_RECORDS and n_test >= TEST_WINDOW_MIN_RECORDS:
-            ok = True
-        if (n_train, n_test) > (best_train, best_test):
-            best_train, best_test = n_train, n_test
-    return best_train, best_test, ok
+    windows, short = windows_for_dates(
+        dates, min_train=TRAIN_WINDOW_MIN_RECORDS, min_test=TEST_WINDOW_MIN_RECORDS)
+    train, test = max((count_records(w, dates) for w in windows), default=(0, 0))
+    return train, test, short
 
 
 def _group_progress(groups: dict[tuple, list[dict]], req: dict) -> list[dict]:
     out = []
     recent = datetime.utcnow() - timedelta(days=14)
+    need = max(req["min_group_records"], req["min_train_window_records"] + req["min_test_window_records"])
     for (symbol, interval, style), recs in groups.items():
         dates = [r["date"] for r in recs]
         span = (max(dates) - min(dates)).total_seconds() / 86400 if dates else 0.0
-        best_train, best_test, window_ok = _best_window(dates)
+        best_train, best_test, short = _best_window(dates)
+        scope = scope_of_model(symbol)
+        pairs = Counter(r["symbol"] for r in recs)
+        wins = sum(1 for r in recs if r["label"] == 1)
+        missing = []
+        if len(recs) < need:
+            missing.append(f"{len(recs)} of {need} approved records")
+        if span < req["min_group_span_days"]:
+            missing.append(f"{span:.1f} of {req['min_group_span_days']} days of data")
+        if scope == BOTH:
+            sides = Counter(market_of(r["symbol"]) for r in recs)
+            for side, count in sides.items():
+                if count < req["min_both_side_records"]:
+                    missing.append(f"{count} of {req['min_both_side_records']} records from {SCOPE_LABEL[side]}")
+        if len(recs) >= need and wins in (0, len(recs)):
+            missing.append("both winning and losing records")
+        if not missing and not best_train:
+            missing.append("enough records close enough together in time")
         out.append({
             "symbol": symbol, "interval": interval, "trading_style": style,
+            "scope": scope, "scope_label": SCOPE_LABEL[scope],
+            "pairs": dict(pairs.most_common()),
             "records": len(recs),
             "recent_records": sum(1 for d in dates if d >= recent),
             "span_days": round(span, 1),
             "first": min(dates).isoformat() if dates else None,
             "last": max(dates).isoformat() if dates else None,
-            "wins": sum(1 for r in recs if r["label"] == 1),
+            "wins": wins,
             "best_train_window_records": best_train,
             "best_test_window_records": best_test,
+            "short_history": short,
+            "missing": missing,
             # exactly what walk-forward needs, so "ready" means a retrain will train it
-            "ready": len(recs) >= req["min_group_records"] and window_ok,
+            "ready": not missing,
             "promotable": len(recs) >= req["min_promotion_samples"],
         })
     out.sort(key=lambda g: (-g["records"], g["symbol"]))
@@ -260,20 +295,14 @@ def _dataset_blockers(records: list[dict], groups: list[dict], req: dict) -> lis
     if len(styles) < req["min_styles"]:
         blockers.append(f"{len(styles)} of {req['min_styles']} trading styles")
     if not any(g["ready"] for g in groups):
-        best = groups[0] if groups else None
-        if best:
+        if groups:
+            best = groups[0]
             blockers.append(
-                f"no pair/timeframe/style has {req['min_train_window_records']} records inside one "
-                f"{req['walk_forward_train_days']}-day training window plus {req['min_test_window_records']}+ "
-                f"in the {req['walk_forward_test_days']} days after it (best: {best['symbol']} {best['interval']} "
-                f"{best['trading_style']}: {best['records']} records over {best['span_days']} days, "
-                f"{best['best_train_window_records']} in its fullest training window)"
-            )
+                f"no model has enough data yet (closest: "
+                f"{_group_name(best['symbol'], best['interval'], best['trading_style'])}, "
+                f"which has {', '.join(best['missing'])})")
         else:
-            blockers.append(
-                f"no pair/timeframe/style has {req['min_train_window_records']} records inside one "
-                f"{req['walk_forward_train_days']}-day training window yet"
-            )
+            blockers.append("no approved records with usable features yet")
     return blockers
 
 
@@ -381,13 +410,14 @@ def expire_stale_runs() -> int:
         db.close()
 
 
-def run_retrain(*, run_type: str = "NIGHTLY", pairs: list[str] | None = None) -> dict:
+def run_retrain(*, run_type: str = "NIGHTLY", pairs: list[str] | None = None,
+                scopes: list[str] | None = None) -> dict:
     """Run a retrain now, in this thread (training autopilot, drift monitor)."""
     if not acquire_lock():
         return {"status": "SKIPPED", "reason": "Another retrain is already running"}
     try:
         run_id = _create_run(run_type)
-        return _execute_run(run_id, run_type=run_type, pairs=pairs)
+        return _execute_run(run_id, run_type=run_type, pairs=pairs, scopes=scopes)
     finally:
         release_lock()
 
@@ -396,12 +426,14 @@ def start_retrain(
     *,
     run_type: str = "MANUAL",
     pairs: list[str] | None = None,
+    scopes: list[str] | None = None,
     on_complete=None,
 ) -> dict:
     """Start a retrain in a background thread and return at once (admin buttons).
 
     A retrain can take minutes; running it inside the request would hit the
     gunicorn timeout. Poll list_training_runs()/get_training_run(run_id).
+    scopes limits it to currency, gold and/or both; pairs to the scopes that learn from them.
     on_complete(result) runs in the worker thread after the run.
     """
     expire_stale_runs()
@@ -416,7 +448,7 @@ def start_retrain(
     def worker():
         result = {"run_id": run_id, "status": "FAILED"}
         try:
-            result = _execute_run(run_id, run_type=run_type, pairs=pairs)
+            result = _execute_run(run_id, run_type=run_type, pairs=pairs, scopes=scopes)
         except Exception as exc:  # _execute_run already records failures
             log.exception("Background retrain %s crashed", run_id)
             result = {"run_id": run_id, "status": "FAILED", "error": str(exc)}
@@ -432,7 +464,8 @@ def start_retrain(
     return {"run_id": run_id, "status": "RUNNING"}
 
 
-def _execute_run(run_id: int, *, run_type: str, pairs: list[str] | None) -> dict:
+def _execute_run(run_id: int, *, run_type: str, pairs: list[str] | None,
+                 scopes: list[str] | None = None) -> dict:
     models_created = 0
     models_promoted = 0
     pairs_processed = 0
@@ -449,25 +482,23 @@ def _execute_run(run_id: int, *, run_type: str, pairs: list[str] | None) -> dict
             reason = "Not enough training data: " + "; ".join(blockers)
             _finalize_run(run_id, "SKIPPED", 0, 0, 0, [reason])
             return {"run_id": run_id, "status": "SKIPPED", "reason": reason, "blockers": blockers}
-        from services.dataset_service import create_dataset_version
-        dataset_version = create_dataset_version("APPROVED")
-        target_pairs = {p.upper() for p in (pairs or list(settings.get_supported_pairs() or SUPPORTED_PAIRS))}
-
-        ready_keys = [
-            (g["symbol"].upper(), g["interval"], g["trading_style"])
-            for g in progress if g["ready"] and g["symbol"].upper() in target_pairs
-        ]
+        wanted = set(scopes) if scopes else scopes_for_pairs(pairs) if pairs else set(SCOPES)
+        chosen = [g for g in progress if g["scope"] in wanted]
+        waiting = [f"{_group_name(g['symbol'], g['interval'], g['trading_style'])}: not trained yet, has "
+                   + ", ".join(g["missing"]) for g in chosen if not g["ready"]]
+        ready_keys = [(g["symbol"], g["interval"], g["trading_style"]) for g in chosen if g["ready"]]
         if not ready_keys:
-            reason = (
-                "None of the selected pairs has a pair/timeframe/style with enough records for "
-                f"walk-forward ({req['min_train_window_records']} in one {req['walk_forward_train_days']}-day "
-                f"training window, {req['min_test_window_records']}+ after it)"
-            )
+            reason = "Not enough training data for " + (
+                "this choice: " + "; ".join(waiting) if waiting
+                else " or ".join(SCOPE_LABEL[x] for x in SCOPES if x in wanted) + ": no approved records")
             _finalize_run(run_id, "SKIPPED", 0, 0, 0, [reason])
             return {"run_id": run_id, "status": "SKIPPED", "reason": reason}
-
+        notes.extend(waiting)
+        from services.dataset_service import create_dataset_version
+        dataset_version = create_dataset_version("APPROVED")
         for key in ready_keys:
-            group = groups.get(key) or groups.get((key[0].lower(), key[1], key[2])) or []
+            group = groups[key]
+            name = _group_name(*key)
             pairs_processed += 1
             try:
                 result = _train_pair_group(
@@ -476,22 +507,22 @@ def _execute_run(run_id: int, *, run_type: str, pairs: list[str] | None) -> dict
                     run_type=run_type,
                 )
                 if result and result.get("model_type_errors"):
-                    notes.append(f"{'/'.join(key)}: " + "; ".join(result["model_type_errors"]))
+                    notes.append(f"{name}: " + "; ".join(result["model_type_errors"]))
                 if result and result.get("version_id"):
                     models_created += 1
                     if result.get("promoted"):
                         models_promoted += 1
                     else:
                         notes.append(
-                            f"{'/'.join(key)}: candidate #{result['version_id']} not promoted ("
+                            f"{name}: candidate #{result['version_id']} not promoted ("
                             + "; ".join((result.get("promotion") or {}).get("reasons") or ["gate failed"])
                             + ")"
                         )
                 elif result and result.get("skipped"):
-                    notes.append(f"{'/'.join(key)}: {result['skipped']}")
+                    notes.append(f"{name}: {result['skipped']}")
             except Exception as exc:
                 log.exception("Retrain failed for %s", key)
-                errors.append(f"{key}: {exc}")
+                errors.append(f"{name}: {exc}")
 
         # Drift scan after training
         try:
@@ -502,7 +533,7 @@ def _execute_run(run_id: int, *, run_type: str, pairs: list[str] | None) -> dict
 
         status = "COMPLETED" if not errors else "COMPLETED_WITH_ERRORS"
         _finalize_run(run_id, status, pairs_processed, models_created, models_promoted, errors, notes)
-        if not pairs:  # a one-pair retrain leaves the other pairs' new records untrained
+        if not pairs and not scopes:  # a partial retrain leaves the other new records untrained
             from services.training_autopilot import mark_trained
             mark_trained(len(records))
         return {
@@ -561,13 +592,17 @@ def _train_pair_group(
         **{k: v for k, v in best_wf.items() if k not in ("window_metrics", "validated_artifact")},
         "artifact_source": "oos_validated_fold",
         "model_type": best_type,
+        "trained_on_pairs": dict(Counter(r["symbol"] for r in group).most_common()),
     }
     # Feature baseline for PSI drift vs live meta features
     feature_baseline: dict[str, list[float]] = {}
+    by_symbol: dict[str, dict[str, list[float]]] = {}
     for rec in group:
-        for key, val in (rec.get("features") or {}).items():
+        own = by_symbol.setdefault(rec["symbol"].upper(), {})
+        for name, val in (rec.get("features") or {}).items():
             if isinstance(val, (int, float)):
-                feature_baseline.setdefault(key, []).append(float(val))
+                feature_baseline.setdefault(name, []).append(float(val))
+                own.setdefault(name, []).append(float(val))
     version = save_candidate_version(
         symbol=symbol,
         interval=interval,
@@ -579,6 +614,7 @@ def _train_pair_group(
         training_data_start=group[0]["date"],
         training_data_end=group[-1]["date"],
         feature_baseline=feature_baseline,
+        feature_baseline_by_symbol=by_symbol,
     )
     if not version:
         return {"skipped": "could not save the candidate model"}
@@ -646,7 +682,8 @@ def _train_pair_group(
         # Failed gate → retire/discard challenger and keep reasons on ShadowEvaluation
         retire_version(version.id, reason="; ".join(promo.get("reasons") or ["gate_failed"]))
 
-    aggregate_pair_performance(symbol, interval, style, version.id if promoted else None)
+    for pair in by_symbol:
+        aggregate_pair_performance(pair, interval, style, version.id if promoted else None)
     return {"version_id": version.id, "promoted": promoted, "promotion": promo,
             "model_type_errors": type_errors}
 

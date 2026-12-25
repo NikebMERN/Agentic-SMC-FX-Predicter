@@ -15,6 +15,7 @@ log = get_logger("services.drift_monitor")
 PAUSED_PAIRS_KEY = "drift_paused_pairs_json"
 RETRAIN_QUEUE_KEY = "drift_retrain_queue_json"
 PSI_THRESHOLD_KEY = "drift_psi_threshold"
+MIN_PAIR_BASELINE = 50  # records of one pair before its distribution means anything
 
 
 def _load_json_setting(key: str, default):
@@ -179,15 +180,20 @@ def rolling_outcomes(symbol: str, interval: str, trading_style: str, limit: int 
 def _champion_feature_baseline(symbol: str, interval: str, trading_style: str) -> dict[str, list[float]]:
     """Load train-window feature baseline from champion meta.json if present."""
     try:
-        from services.ml_service import get_active_model
+        from services.ml_service import resolve_active_model
         from ml.model_registry import load_bundle
-        row = get_active_model(symbol, interval, trading_style)
+        row = resolve_active_model(symbol, interval, trading_style)
         if not row:
             return {}
         bundle = load_bundle(row.id, symbol=row.symbol, interval=row.interval, model_path=row.path or None)
         if not bundle:
             return {}
         meta = bundle.get("meta") or {}
+        if row.symbol != symbol.upper():
+            # Pooled model: compare the pair with its own training records, never with the
+            # mix of all pairs, which would look like drift for every single pair.
+            own = (meta.get("feature_baseline_by_symbol") or {}).get(symbol.upper()) or {}
+            return {k: list(v) for k, v in own.items() if len(v) >= MIN_PAIR_BASELINE}
         baseline = meta.get("feature_baseline") or meta.get("train_feature_baseline") or {}
         if isinstance(baseline, dict):
             return {k: list(v) for k, v in baseline.items() if isinstance(v, (list, tuple))}

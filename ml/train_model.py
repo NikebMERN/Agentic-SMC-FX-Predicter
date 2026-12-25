@@ -28,7 +28,7 @@ def _base_rf():
         min_samples_leaf=5,
         class_weight="balanced_subsample",
         random_state=42,
-        n_jobs=-1,
+        n_jobs=1,  # datasets are small: starting threads costs more than it saves
     )
 
 
@@ -40,6 +40,7 @@ def _try_lightgbm():
             learning_rate=0.05,
             num_leaves=31,
             random_state=42,
+            n_jobs=1,
             verbose=-1,
         )
     except ImportError:
@@ -54,6 +55,7 @@ def _try_xgboost():
             max_depth=5,
             learning_rate=0.05,
             random_state=42,
+            n_jobs=1,
             eval_metric="logloss",
         )
     except ImportError:

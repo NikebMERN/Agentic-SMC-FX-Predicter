@@ -227,15 +227,15 @@ def test_readiness_reports_blockers_and_groups(initialized_db, monkeypatch):
     assert any("of 100 approved records" in b for b in data["blockers"])
     assert any("of 2 markets" in b for b in data["blockers"])
     group = data["groups"][0]
-    assert (group["symbol"], group["records"], group["ready"]) == ("EURUSD", 12, False)
+    assert (group["symbol"], group["records"], group["ready"]) == ("FX", 12, False)
 
-    # 70 over 60 days: only ~52 fall in one 45-day window -> trainable; 40 over 60 days is not
-    big = _records("EURUSD", 70, days=60) + _records("GBPUSD", 40, days=60)
+    # Currencies are pooled into one model; gold has its own; "both" learns from everything.
+    big = _records("EURUSD", 70, days=60) + _records("GBPUSD", 40, days=60) + _records("XAUUSD", 19, days=7)
     monkeypatch.setattr(nr, "_load_training_records", lambda: big)
     data = nr.training_readiness()
     assert data["can_train"] is True and not data["blockers"]
-    ready = {g["symbol"]: g["ready"] for g in data["groups"]}
-    assert ready == {"EURUSD": True, "GBPUSD": False}
+    ready = {g["scope"]: (g["records"], g["ready"]) for g in data["groups"]}
+    assert ready == {"both": (129, True), "currency": (110, True), "gold": (19, False)}
 
 
 def _wait_for_run(run_id, timeout=20):
@@ -458,7 +458,7 @@ def test_retrain_with_enough_records_trains_a_candidate(initialized_db, monkeypa
 
     result = nr.run_retrain(run_type="MANUAL")
     assert result["status"] in ("COMPLETED", "COMPLETED_WITH_ERRORS"), result
-    assert result["pairs_processed"] == 2
+    assert result["pairs_processed"] == 1  # one pooled currency model
     assert result["models_created"] >= 1, result
     run = nr.get_training_run(result["run_id"])
     assert run["models_created"] == result["models_created"]

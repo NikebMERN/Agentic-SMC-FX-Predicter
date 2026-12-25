@@ -19,6 +19,30 @@ def _direction_from_action(action: str, direction: str | None) -> str | None:
     return None
 
 
+_DIRECTION_CODE = {"bullish": 1.0, "bearish": -1.0}
+# Raw price units or bookkeeping ids: meaningless across pairs (sl_atr, tp_atr and
+# atr_percentile carry the volatility information in comparable units).
+_NOT_TRAINABLE = ("atr", "threshold_version_id")
+
+
+def numeric_features(features: dict) -> dict[str, float]:
+    """The numbers a model can use. Text fields are dropped (each has a numeric twin),
+    except the direction, which becomes 1 / -1 / 0."""
+    out = {}
+    for key, value in features.items():
+        if key == "rule_direction":
+            out[key] = _DIRECTION_CODE.get(value, 0.0)
+        elif value is None:
+            out[key] = 0.0
+        elif isinstance(value, (int, float)):
+            out[key] = float(value)
+    return out
+
+
+def training_features(features: dict) -> dict[str, float]:
+    return {k: v for k, v in numeric_features(features).items() if k not in _NOT_TRAINABLE}
+
+
 def build_meta_features(
     analysis: dict,
     decision: dict,

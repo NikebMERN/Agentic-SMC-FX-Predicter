@@ -69,3 +69,53 @@ def generate_windows(
         )
         cursor += timedelta(days=step_days)
     return windows
+
+
+# Less history than one full train + test window: use expanding windows instead, as long
+# as the records cover this many days.
+MIN_HISTORY_DAYS = 5
+SHORT_HISTORY_FOLDS = 4
+SHORT_HISTORY_TEST_RECORDS = 10
+
+
+def count_records(window: WalkForwardWindow, dates: list[datetime]) -> tuple[int, int]:
+    return (sum(1 for d in dates if window.train_start <= d < window.train_end),
+            sum(1 for d in dates if window.test_start <= d < window.test_end))
+
+
+def windows_for_dates(
+    dates: list[datetime], *, min_train: int, min_test: int = 3,
+) -> tuple[list[WalkForwardWindow], bool]:
+    """Usable walk-forward windows for these records: (windows, short_history).
+
+    Normal rolling windows when at least one holds enough records. Otherwise, when the
+    history is still shorter than one such window, the model trains on the older records
+    and is tested on the newer ones, in up to four steps. Tests always come after the
+    training records, with the same purge + embargo gap between them.
+    """
+    ordered = sorted(dates)
+    if len(ordered) < min_train + min_test:
+        return [], False
+    first, last = ordered[0], ordered[-1]
+    rolling = [w for w in generate_windows(first, last)
+               if (n := count_records(w, ordered))[0] >= min_train and n[1] >= min_test]
+    if rolling:
+        return rolling, False
+
+    train_days, test_days, _step, embargo_days = walk_forward_params()
+    span = last - first
+    if span < timedelta(days=MIN_HISTORY_DAYS) or span >= timedelta(days=train_days + test_days + 2 * embargo_days):
+        return [], False
+    gap = timedelta(days=2 * embargo_days)
+    start = next((i for i in range(int(len(ordered) * 0.6), len(ordered))
+                  if sum(1 for d in ordered if d < ordered[i] - gap) >= min_train), None)
+    if start is None or len(ordered) - start < min_test:
+        return [], False
+    remaining = len(ordered) - start
+    folds = max(1, min(SHORT_HISTORY_FOLDS, remaining // SHORT_HISTORY_TEST_RECORDS))
+    cuts = [ordered[start + remaining * k // folds] for k in range(folds)]
+    ends = cuts[1:] + [last + timedelta(microseconds=1)]
+    windows = [WalkForwardWindow(first, cut - gap, cut, end, embargo_start=cut - gap, embargo_end=cut)
+               for cut, end in zip(cuts, ends)]
+    windows = [w for w in windows if count_records(w, ordered)[1] >= min_test]
+    return windows, bool(windows)

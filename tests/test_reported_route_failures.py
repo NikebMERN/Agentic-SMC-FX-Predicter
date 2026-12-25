@@ -1,13 +1,13 @@
 from db.models import ModelVersion
 from db.session import SessionLocal
 from tests.helpers import auth, register_and_login
-from admin_panel import _model_display_name
+from ml.scopes import default_model_name
 
 
 def test_model_version_sequence():
-    assert _model_display_name(1) == "Model 1.0"
-    assert _model_display_name(10) == "Model 1.9"
-    assert _model_display_name(11) == "Model 2.0"
+    assert default_model_name(1, "FX") == "FX-Model 1.0"
+    assert default_model_name(10, "XAUUSD") == "XAU-Model 1.9"
+    assert default_model_name(11, "ALL") == "MIX-Model 2.0"
 
 
 def test_reported_user_routes_do_not_return_internal_error(client, admin_token):
@@ -42,7 +42,7 @@ def test_model_semantic_name_and_edit(client, admin_token):
         db.close()
     listed = client.get("/admin/api/models/versions", headers=auth(admin_token))
     item = next(row for row in listed.get_json()["versions"] if row["id"] == version_id)
-    assert item["name"].startswith("Model ")
+    assert item["name"].startswith("FX-Model ")
     renamed = client.patch(
         f"/admin/api/models/versions/{version_id}/name",
         headers=auth(admin_token), json={"name": "Model 2.0 Institutional"},

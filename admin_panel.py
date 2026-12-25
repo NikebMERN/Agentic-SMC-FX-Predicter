@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 import joblib
 from flask import Blueprint, jsonify, request, send_from_directory  # type: ignore
 
+from ml.scopes import default_model_name
 from services.feed_guard import last_block_reason
 from engine.data import DATA_DIR, active_provider, csv_path, get_data, normalize_symbol, validate_interval, supported_intervals
 from engine.model_trainer import MODEL_DIR  # legacy artifact listing only
@@ -800,11 +801,6 @@ def force_close_trade(admin_id, trade_id):
 # ---------------------------------------------------------------------
 # Models & data
 # ---------------------------------------------------------------------
-def _model_display_name(version_id):
-    position = max(int(version_id) - 1, 0)
-    return f"Model {position // 10 + 1}.{position % 10}"
-
-
 @admin_bp.route("/admin/api/models")
 @admin_required
 def list_models(admin_id):
@@ -819,7 +815,7 @@ def list_models(admin_id):
                 db_files.add(fname)
             models.append({
                 "id": v.id,
-                "name": v.display_name or _model_display_name(v.id),
+                "name": v.display_name or default_model_name(v.id, v.symbol),
                 "file": fname,
                 "symbol": v.symbol,
                 "interval": v.interval,
@@ -874,8 +870,13 @@ def _legacy_model_entry(path: str) -> dict:
 @admin_bp.route("/admin/api/models/retrain", methods=["POST"])
 @admin_required
 def retrain_model(admin_id):
-    """Start a meta-model retrain (optionally one pair) in the background."""
+    """Start a meta-model retrain in the background. Optional: scope (currency, gold or
+    both), or symbol to retrain the models that learn from that pair."""
+    from ml.scopes import SCOPES
     data = request.get_json(silent=True) or {}
+    scope = data.get("scope")
+    if scope is not None and scope not in SCOPES:
+        return jsonify({"error": "scope must be currency, gold or both"}), 400
     pairs = None
     raw_symbol = (data.get("symbol") or "").strip()
     if raw_symbol:
@@ -883,20 +884,20 @@ def retrain_model(admin_id):
             pairs = [normalize_symbol(raw_symbol)]
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
-    return _start_retrain_response(admin_id, "retrain_model", pairs)
+    return _start_retrain_response(admin_id, "retrain_model", pairs, scopes=[scope] if scope else None)
 
 
-def _start_retrain_response(admin_id, action, pairs, on_complete=None, extra=None):
+def _start_retrain_response(admin_id, action, pairs, on_complete=None, extra=None, scopes=None):
     """Shared by every retrain button: 202 + run_id, or 409 when one is running."""
     from services.nightly_retrain import start_retrain
     try:
-        started = start_retrain(run_type="MANUAL", pairs=pairs, on_complete=on_complete)
+        started = start_retrain(run_type="MANUAL", pairs=pairs, scopes=scopes, on_complete=on_complete)
     except Exception as exc:
         log.exception("could not start retrain")
         return jsonify({"error": f"Could not start the retrain: {exc}"}), 500
     if started.get("status") == "BUSY":
         return jsonify({"error": started["reason"], "code": "retrain_running"}), 409
-    log_admin_action(admin_id, action, "training_run", started["run_id"], {"pairs": pairs or "all", **(extra or {})})
+    log_admin_action(admin_id, action, "training_run", started["run_id"], {"pairs": pairs or "all", "scopes": scopes or "all", **(extra or {})})
     log.info("Admin %s started MANUAL retrain run %s (%s)", admin_id, started["run_id"], pairs or "all pairs")
     return jsonify({
         "message": "Retrain started",
@@ -1716,7 +1717,7 @@ def list_model_versions(admin_id):
         for r in rows:
             versions.append({
                 "id": r.id,
-                "name": r.display_name or _model_display_name(r.id),
+                "name": r.display_name or default_model_name(r.id, r.symbol),
                 "symbol": r.symbol,
                 "interval": r.interval,
                 "val_accuracy": r.val_accuracy,
@@ -1962,6 +1963,14 @@ def ml_training_readiness(admin_id):
     readiness = training_readiness()
     return jsonify({**readiness, "collector": training_collector.status(),
                     "autopilot": training_autopilot.status(readiness)})
+
+
+@admin_bp.route("/admin/api/ml/live-win-rate")
+@admin_required
+def ml_live_win_rate(admin_id):
+    """Win rate of the current and newest models on trades made after their training."""
+    from services.model_live import live_win_rates
+    return jsonify(live_win_rates())
 
 
 @admin_bp.route("/admin/api/ml/training-autopilot", methods=["PUT"])

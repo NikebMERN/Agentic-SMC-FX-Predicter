@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client.js";
+import LiveWinRate from "../components/LiveWinRate.jsx";
 import PageAlerts from "../components/PageAlerts.jsx";
 import TrainingReadiness from "../components/TrainingReadiness.jsx";
 import { usePageLoad } from "../hooks/usePageLoad.js";
 import { useRetrain } from "../hooks/useRetrain.js";
+
+const SCOPES = [
+  ["", "All models"],
+  ["currency", "Currencies only (FX-)"],
+  ["gold", "Gold only (XAU-)"],
+  ["both", "Currencies + gold (MIX-)"],
+];
 
 const metric = (value, digits = 3) => (value == null ? "—" : Number(value).toFixed(digits));
 
@@ -15,6 +23,7 @@ function StatusBadge({ row }) {
 
 export default function ModelsPage() {
   const [symbol, setSymbol] = useState("EURUSD");
+  const [scope, setScope] = useState("");
   const [versions, setVersions] = useState([]);
   const [legacy, setLegacy] = useState([]);
   const [showLegacy, setShowLegacy] = useState(false);
@@ -80,9 +89,9 @@ export default function ModelsPage() {
     }
   }
 
-  const retrain = (all) => run("retrain", async () => {
-    const res = await startRetrain("/models/retrain", all ? {} : { symbol });
-    setNotice(`Retrain #${res.run_id} started for ${all ? "all pairs" : symbol} — this page updates when it finishes.`);
+  const retrain = () => run("retrain", async () => {
+    const res = await startRetrain("/models/retrain", scope ? { scope } : {});
+    setNotice(`Retrain #${res.run_id} started: ${SCOPES.find(([key]) => key === scope)[1]} — this page updates when it finishes.`);
   });
 
   const refreshPair = () => run("refresh", async () => {
@@ -108,10 +117,10 @@ export default function ModelsPage() {
   });
 
   const activate = (row) => {
-    if (!confirm(`Make ${row.name} the champion for ${row.symbol} ${row.interval} ${row.trading_style}? The current champion is retired (you can switch back).`)) return;
+    if (!confirm(`Make ${row.name} the champion for ${row.market_label} ${row.interval} ${row.trading_style}? The current champion is retired (you can switch back).`)) return;
     run("activate", async () => {
       await api(`/ml/model-versions/${row.id}/activate`, { method: "POST" });
-      setNotice(`${row.name} is now the champion for ${row.symbol} ${row.interval} ${row.trading_style}`);
+      setNotice(`${row.name} is now the champion for ${row.market_label} ${row.interval} ${row.trading_style}`);
       await reload();
     });
   };
@@ -148,8 +157,9 @@ export default function ModelsPage() {
       <div>
         <h1 className="text-lg font-semibold">Models &amp; data</h1>
         <p className="text-sm text-[#8b949e]">
-          Predictions always combine the SMC/ICT rules with the <strong>champion meta-model</strong> of the
-          {" "}pair + timeframe + style when one exists. Retraining learns from approved training records
+          Predictions always combine the SMC/ICT rules with the <strong>champion meta-model</strong> for the
+          {" "}market, timeframe and style when one exists: gold uses the XAU- model, currencies the FX- model, and
+          {" "}both fall back to the combined MIX- model. Retraining learns from approved training records
           {" "}(real signal outcomes) and only promotes a new model that passes the walk-forward gate.
         </p>
       </div>
@@ -163,17 +173,24 @@ export default function ModelsPage() {
       />
 
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#30363d] bg-[#161b22] p-3">
+        <select
+          value={scope}
+          onChange={(e) => setScope(e.target.value)}
+          aria-label="Models to retrain"
+          className="rounded border border-[#30363d] bg-[#0d1117] px-2 py-1 text-sm"
+        >
+          {SCOPES.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </select>
+        <button type="button" onClick={retrain} disabled={retraining || !!busy} className="rounded bg-[#2f81f7] px-3 py-1 text-sm text-white disabled:opacity-50">
+          {retraining ? "Retraining…" : "Retrain"}
+        </button>
+        <span className="mx-1 h-5 w-px bg-[#30363d]" />
         <input
           value={symbol}
           onChange={(e) => setSymbol(e.target.value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 6))}
           aria-label="Pair"
           className="w-28 rounded border border-[#30363d] bg-[#0d1117] px-2 py-1 text-sm"
         />
-        <button type="button" onClick={() => retrain(false)} disabled={retraining || !!busy || symbol.length !== 6} className="rounded bg-[#2f81f7] px-3 py-1 text-sm text-white disabled:opacity-50">
-          {retraining ? "Retraining…" : `Retrain ${symbol || "pair"}`}
-        </button>
-        <button type="button" onClick={() => retrain(true)} disabled={retraining || !!busy} className={btn}>Retrain all pairs</button>
-        <span className="mx-1 h-5 w-px bg-[#30363d]" />
         <button type="button" onClick={refreshPair} disabled={!!busy || symbol.length !== 6} className={btn}>
           {busy === "refresh" ? "Refreshing…" : "Refresh candles"}
         </button>
@@ -201,16 +218,18 @@ export default function ModelsPage() {
         </div>
       )}
 
+      <LiveWinRate refreshKey={readinessKey} />
+
       <TrainingReadiness refreshKey={readinessKey} compact />
 
       <section>
         <h2 className="mb-2 text-sm font-semibold text-[#8b949e]">Meta-model registry</h2>
         <div className="max-h-96 overflow-auto rounded-lg border border-[#30363d]">
-          <table className="w-full text-sm">
+          <table className="w-full text-sm [&_td]:pr-3 [&_th]:pr-3">
             <thead className="sticky top-0 bg-[#161b22] text-left text-[#8b949e]">
               <tr>
-                <th className="p-2">Name</th><th>Market</th><th>Created</th><th>Samples</th>
-                <th>Precision</th><th>F1</th><th>Win rate</th><th>Status</th><th />
+                <th className="p-2">Name</th><th>Trained on</th><th>Created</th><th>Samples</th>
+                <th>Precision</th><th>F1</th><th title="Walk-forward test: win rate of the setups the model accepted">Test win rate</th><th>Status</th><th />
               </tr>
             </thead>
             <tbody>
@@ -219,12 +238,12 @@ export default function ModelsPage() {
                   <td className="p-2">
                     <button type="button" onClick={() => rename(v)} title="Rename" className="text-[#58a6ff] hover:underline">{v.name}</button>
                   </td>
-                  <td>{v.symbol} <span className="text-xs text-[#8b949e]">{v.interval} · {v.trading_style}</span></td>
+                  <td>{v.market_label} <span className="text-xs text-[#8b949e]">{v.interval} · {v.trading_style}</span></td>
                   <td className="text-xs text-[#8b949e]">{v.created_at ? new Date(`${v.created_at}Z`).toLocaleString() : "—"}</td>
                   <td>{v.samples ?? "—"}</td>
                   <td>{metric(v.precision)}</td>
                   <td>{metric(v.f1)}</td>
-                  <td>{v.win_rate != null ? `${(v.win_rate * 100).toFixed(1)}%` : "—"}</td>
+                  <td>{v.metrics?.accepted_win_rate != null ? `${(v.metrics.accepted_win_rate * 100).toFixed(1)}%` : "—"}</td>
                   <td><StatusBadge row={v} /></td>
                   <td>
                     {!v.is_champion && (

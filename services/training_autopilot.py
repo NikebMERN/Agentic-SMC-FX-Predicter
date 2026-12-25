@@ -297,8 +297,8 @@ def _next_step(readiness: dict, cfg: dict, plan: dict, eta: int | None) -> str:
     if not readiness["can_train"]:
         text = f"Collecting data: {have} of {need} approved records."
         if have >= need:
-            text = (f"There are {have} approved records, but no single pair has enough of them over enough "
-                    "days yet.")
+            text = (f"There are {have} approved records, but no model (currencies, gold or both) has "
+                    "enough of them over enough days yet.")
         if cfg["mode"] == MANUAL:
             return text + " A retrain would be skipped for now."
         text += " Training starts by itself when there is enough."

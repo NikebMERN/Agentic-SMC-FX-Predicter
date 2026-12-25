@@ -9,15 +9,17 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import brier_score_loss, f1_score, precision_score, recall_score
 
-from ml.train_model import train_candidate
-from ml.walk_forward import generate_windows
+from ml.train_model import MIN_SAMPLES, train_candidate
+from ml.walk_forward import windows_for_dates
+
+ACCEPT_THRESHOLD = 0.6  # P(win) from which a setup counts as accepted by the model
 
 
 def run_walk_forward_backtest(
     records: list[dict],
     *,
     model_type: str = "RANDOM_FOREST",
-    accept_threshold: float = 0.6,
+    accept_threshold: float = ACCEPT_THRESHOLD,
 ) -> dict:
     """records: [{date, features: dict, label: 0|1, risk_reward?, weight?}, ...]
 
@@ -30,14 +32,15 @@ def run_walk_forward_backtest(
     df = pd.DataFrame(records)
     df["date"] = pd.to_datetime(df["date"])
     df = df.sort_values("date").reset_index(drop=True)
-    start, end = df["date"].min().to_pydatetime(), df["date"].max().to_pydatetime()
-    windows = generate_windows(start, end)
+    windows, short_history = windows_for_dates(
+        [d.to_pydatetime() for d in df["date"]], min_train=MIN_SAMPLES)
     if not windows:
         return {"windows": 0, "passed": False, "reason": "no_windows", "validated_artifact": None}
 
-    feature_cols = list(records[0]["features"].keys())
-    for col in feature_cols:
-        df[col] = df["features"].apply(lambda f, c=col: f.get(c, 0))
+    # Records of different ages can have different features; a missing one counts as 0.
+    feature_cols = list(dict.fromkeys(k for r in records for k in r["features"]))
+    # Kept apart from df: "risk_reward" is both a feature and the trade's real payoff.
+    features = pd.DataFrame([{c: f.get(c, 0) for c in feature_cols} for f in df["features"]], index=df.index)
 
     all_y, all_p, all_returns, accepted = [], [], [], 0
     window_metrics = []
@@ -52,7 +55,7 @@ def run_walk_forward_backtest(
         if len(train_df) < 20 or len(test_df) < 3:
             continue
 
-        X_train = train_df[feature_cols]
+        X_train = features[train_mask]
         y_train = train_df["label"].astype(int)
         w_train = None
         if "weight" in train_df.columns:
@@ -67,7 +70,7 @@ def run_walk_forward_backtest(
         cal = result["calibrator"]
         # Align test columns to the features the calibrator was fit on
         used_features = result.get("feature_names") or feature_cols
-        X_test = test_df.reindex(columns=used_features, fill_value=0.0)
+        X_test = features[test_mask].reindex(columns=used_features, fill_value=0.0)
         y_test = test_df["label"].astype(int)
         proba = cal.predict_proba(X_test)[:, 1]
         preds = (proba >= 0.5).astype(int)
@@ -120,6 +123,9 @@ def run_walk_forward_backtest(
         "accepted_signals": accepted,
         "rejected_signals": len(all_y) - accepted,
         "win_rate": float(y_arr.mean()),
+        # win_rate is every test setup; this one only those the model accepted
+        "accepted_win_rate": float(y_arr[p_arr >= accept_threshold].mean()) if accepted else None,
+        "short_history": short_history,
         "precision": float(precision_score(y_arr, preds, zero_division=0)),
         "recall": float(recall_score(y_arr, preds, zero_division=0)),
         "f1": float(f1_score(y_arr, preds, zero_division=0)),
