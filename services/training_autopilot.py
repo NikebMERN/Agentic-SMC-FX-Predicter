@@ -5,7 +5,7 @@ A check runs every few minutes (run.py: job "training_cycle"). Each check
   1. collects new setups (services/training_collector.py), and in automatic mode also
   2. approves clean, market-verified records, and
   3. retrains once enough new records arrived or the maximum wait is over.
-In manual mode the admin approves records and presses "Retrain now".
+In manual mode the admin approves records and chooses what to train.
 
 The minimums a retrain needs and the promotion gate apply in both modes.
 """
@@ -304,7 +304,7 @@ def _next_step(readiness: dict, cfg: dict, plan: dict, eta: int | None) -> str:
         text += " Training starts by itself when there is enough."
         return text + (f" At the current pace that takes at least {eta} more day(s)." if eta else "")
     if cfg["mode"] == MANUAL:
-        return "There is enough data. Press Retrain now when you want a new model."
+        return "There is enough data. Choose what to train and press Train now when you want a new model."
     if plan["not_before"]:
         return f"Training is due and starts after {plan['not_before']:%d %b %H:%M} UTC (at most once a day)."
     if plan["due"]:

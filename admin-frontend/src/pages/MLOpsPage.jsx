@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client.js";
 import LiveWinRate from "../components/LiveWinRate.jsx";
 import PageAlerts from "../components/PageAlerts.jsx";
+import RetrainPicker from "../components/RetrainPicker.jsx";
 import TrainingReadiness from "../components/TrainingReadiness.jsx";
 import { useRetrain } from "../hooks/useRetrain.js";
 
@@ -86,11 +87,11 @@ export default function MLOpsPage() {
     },
   });
 
-  async function retrain() {
+  async function retrain(body, label) {
     setNotice(""); setWarning(""); setError("");
     try {
-      const res = await startRetrain("/ml/retrain-now", {});
-      setNotice(`Retrain #${res.run_id} started — this page updates when it finishes.`);
+      const res = await startRetrain("/models/retrain", body);
+      setNotice(`Retrain #${res.run_id} started: ${label} — this page updates when it finishes.`);
       load();
     } catch (e) { setError(e.message); }
   }
@@ -120,13 +121,11 @@ export default function MLOpsPage() {
           <h1 className="text-xl font-semibold">ML Monitoring</h1>
           <p className="text-sm text-[#8b949e]">Champion/challenger registry, drift PSI, shadow feedback, promotion.</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button type="button" onClick={setDefaults} className="rounded border border-[#30363d] px-4 py-2 text-sm">
             Set to default
           </button>
-          <button type="button" onClick={retrain} disabled={retraining} className="rounded bg-[#238636] px-4 py-2 text-sm text-white disabled:opacity-50">
-            {retraining ? "Retraining…" : "Retrain now"}
-          </button>
+          <RetrainPicker onStart={retrain} running={retraining} refreshKey={readinessKey} />
         </div>
       </div>
       <PageAlerts error={error} notice={notice} warning={warning} onClearNotice={() => setNotice("")} onClearWarning={() => setWarning("")} />

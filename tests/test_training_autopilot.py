@@ -152,7 +152,7 @@ def test_next_step_text(monkeypatch):
     ap.mark_trained(100)
     assert "after 30 more" in text(_ready(120))
     ap.configure({"mode": "manual"})
-    assert "Retrain now" in text(_ready(120))
+    assert "Train now" in text(_ready(120))
 
 
 def test_note_says_why_no_data_arrives():

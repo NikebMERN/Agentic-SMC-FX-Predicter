@@ -31,6 +31,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
+# Fail the build when a library cannot load or a model type cannot train
+RUN pip check && python scripts/check_libraries.py
 COPY --from=admin-build /build/static/admin /app/static/admin
 COPY --from=smc-build /build/static/app /app/static/app
 

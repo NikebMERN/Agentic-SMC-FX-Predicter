@@ -3,7 +3,7 @@ import { api } from "../api/client.js";
 
 const MODES = [
   ["automatic", "Automatic", "Collects data, approves clean records and trains by itself."],
-  ["manual", "Manual", "You approve the records and press Retrain now."],
+  ["manual", "Manual", "You approve the records and choose what to train."],
 ];
 
 const localTime = (iso) => new Date(`${iso}Z`).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });

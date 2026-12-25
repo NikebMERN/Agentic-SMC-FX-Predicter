@@ -32,3 +32,9 @@ def test_one_broken_library_leaves_the_other(monkeypatch):
     pytest.importorskip("xgboost")
     _break_import(monkeypatch, {"lightgbm": OSError("libgomp.so.1")})
     assert tm.available_model_types() == ["RANDOM_FOREST", "XGBOOST"]
+
+
+def test_every_model_type_trains_with_the_pinned_versions():
+    """xgboost 2.1.3 loaded but could not train with scikit-learn 1.7."""
+    from scripts.check_libraries import training_problems
+    assert training_problems() == []

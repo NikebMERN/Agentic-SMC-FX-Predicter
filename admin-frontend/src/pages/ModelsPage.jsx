@@ -2,16 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client.js";
 import LiveWinRate from "../components/LiveWinRate.jsx";
 import PageAlerts from "../components/PageAlerts.jsx";
+import RetrainPicker from "../components/RetrainPicker.jsx";
 import TrainingReadiness from "../components/TrainingReadiness.jsx";
 import { usePageLoad } from "../hooks/usePageLoad.js";
 import { useRetrain } from "../hooks/useRetrain.js";
-
-const SCOPES = [
-  ["", "All models"],
-  ["currency", "Currencies only (FX-)"],
-  ["gold", "Gold only (XAU-)"],
-  ["both", "Currencies + gold (MIX-)"],
-];
 
 const metric = (value, digits = 3) => (value == null ? "—" : Number(value).toFixed(digits));
 
@@ -23,7 +17,6 @@ function StatusBadge({ row }) {
 
 export default function ModelsPage() {
   const [symbol, setSymbol] = useState("EURUSD");
-  const [scope, setScope] = useState("");
   const [versions, setVersions] = useState([]);
   const [legacy, setLegacy] = useState([]);
   const [showLegacy, setShowLegacy] = useState(false);
@@ -89,9 +82,9 @@ export default function ModelsPage() {
     }
   }
 
-  const retrain = () => run("retrain", async () => {
-    const res = await startRetrain("/models/retrain", scope ? { scope } : {});
-    setNotice(`Retrain #${res.run_id} started: ${SCOPES.find(([key]) => key === scope)[1]} — this page updates when it finishes.`);
+  const retrain = (body, label) => run("retrain", async () => {
+    const res = await startRetrain("/models/retrain", body);
+    setNotice(`Retrain #${res.run_id} started: ${label} — this page updates when it finishes.`);
   });
 
   const refreshPair = () => run("refresh", async () => {
@@ -173,17 +166,7 @@ export default function ModelsPage() {
       />
 
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#30363d] bg-[#161b22] p-3">
-        <select
-          value={scope}
-          onChange={(e) => setScope(e.target.value)}
-          aria-label="Models to retrain"
-          className="rounded border border-[#30363d] bg-[#0d1117] px-2 py-1 text-sm"
-        >
-          {SCOPES.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-        </select>
-        <button type="button" onClick={retrain} disabled={retraining || !!busy} className="rounded bg-[#2f81f7] px-3 py-1 text-sm text-white disabled:opacity-50">
-          {retraining ? "Retraining…" : "Retrain"}
-        </button>
+        <RetrainPicker onStart={retrain} running={retraining} disabled={!!busy} refreshKey={readinessKey} />
         <span className="mx-1 h-5 w-px bg-[#30363d]" />
         <input
           value={symbol}
