@@ -138,6 +138,7 @@ def test_pairs_are_checked_in_groups_in_turn(collector, monkeypatch):
     _result(valid=False),
     _result(action="NO_TRADE", entry=None),
     _result(take_profit=None, target_liquidity=None),
+    _result(action="NO_TRADE", risk_reward=0.8),  # target too close: the rules never trade it
     RuntimeError("no data"),
 ])
 def test_unusable_results_are_not_saved(collector, bad):

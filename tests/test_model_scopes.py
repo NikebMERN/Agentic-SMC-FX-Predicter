@@ -97,6 +97,26 @@ def test_backtest_pays_wins_with_the_trades_own_risk_reward():
     assert result["expectancy"] > 1.5
 
 
+def test_model_is_judged_only_on_trades_the_system_would_take():
+    """Setups with a 0.8R target counted as trades, though the rules never take them."""
+    from ml.backtest_model import run_walk_forward_backtest
+    from ml.labels import model_would_trade
+    from ml.promotion_gate import evaluate_promotion
+    assert not model_would_trade(0.95, 0.8) and not model_would_trade(0.95, None)
+    assert model_would_trade(0.5, 1.5) and not model_would_trade(0.41, 1.5)
+
+    rng = random.Random(5)
+    records = []
+    for i in range(150):
+        x = rng.random()
+        records.append({"date": datetime(2026, 1, 1) + timedelta(hours=i), "label": int(x > 0.5), "weight": 1.0,
+                        "risk_reward": 0.7, "planned_rr": 0.8, "features": {"x": x, "noise": rng.random()}})
+    result = run_walk_forward_backtest(records)
+    assert result["accepted_signals"] == 0 and result["total_signals"] > 30
+    reasons = evaluate_promotion(result, None, allow_auto_promote=True)["reasons"]
+    assert any(r.startswith("0 of 30 test trades") for r in reasons), reasons
+
+
 def test_text_features_become_numbers():
     snap = _snapshot("EURUSD", random.Random(1))[0].model_dump()
     assert snap["htf_bias"] == "NEUTRAL" and snap["risk_reward"] is None

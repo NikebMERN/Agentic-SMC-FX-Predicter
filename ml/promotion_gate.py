@@ -78,15 +78,12 @@ def evaluate_promotion(
         passed = False
         reasons.append(f"samples {samples} < {gate['min_samples']}")
 
-    trades = int(
-        candidate_metrics.get("accepted_signals")
-        or candidate_metrics.get("n_trades")
-        or candidate_metrics.get("total_signals")
-        or 0
-    )
+    # 0 accepted trades is a real answer, not a missing one
+    trades = int(next((candidate_metrics[k] for k in ("accepted_signals", "n_trades", "total_signals")
+                       if candidate_metrics.get(k) is not None), 0))
     if trades < int(gate.get("min_trades", 0)):
         passed = False
-        reasons.append(f"trades {trades} < {gate['min_trades']}")
+        reasons.append(f"{trades} of {gate['min_trades']} test trades needed to judge it")
 
     for key, minimum in (
         ("profit_factor", gate["min_profit_factor"]),
@@ -96,7 +93,8 @@ def evaluate_promotion(
         value = candidate_metrics.get(key)
         if value is None or value < minimum:
             passed = False
-            reasons.append(f"{key} {value} < {minimum}")
+            shown = "missing" if value is None else f"{value:.2f}"
+            reasons.append(f"{key} {shown} < {minimum}")
     drawdown = candidate_metrics.get("max_drawdown")
     if drawdown is None or drawdown > gate["max_drawdown"]:
         passed = False

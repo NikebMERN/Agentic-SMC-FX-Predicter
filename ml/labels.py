@@ -240,6 +240,20 @@ def _hold_hours(entry_time, exit_ts, fallback: float) -> float:
         return float(fallback)
 
 
+def meets_min_payoff(risk_reward: float | None, style: str = "intraday") -> bool:
+    """The rules never trade a setup whose target pays less than the profile minimum."""
+    from config.trade_profile import get_profile
+    return risk_reward is not None and round(float(risk_reward), 2) >= get_profile(style).min_risk_reward
+
+
+def model_would_trade(p_win: float, planned_rr: float | None, style: str = "intraday") -> bool:
+    """Would the live system take this setup with this P(win)? The payoff rule plus the
+    expectancy gate (engine/ml_gate.py). Uses only what is known before the trade."""
+    from config.trade_profile import get_profile
+    return meets_min_payoff(planned_rr, style) and positive_expectancy(
+        p_win, planned_rr, get_profile(style).expectancy_margin)
+
+
 def positive_expectancy(p_win: float, risk_reward: float, margin: float = 0.05) -> bool:
     """True when P*RR - (1-P) clears the required margin."""
     p = float(p_win)

@@ -48,7 +48,9 @@ def test_size_trade_respects_max_lot_cap():
         assert out["lots"] <= 100.0
 
 
-def test_stale_candles_are_invalid():
+def test_stale_candles_are_invalid(monkeypatch):
+    # At weekends the reason given is the closed market instead
+    monkeypatch.setattr("engine.candle_validator._fx_market_closed", lambda now: False)
     idx = pd.date_range("2020-01-01", periods=80, freq="h")
     closes = np.linspace(1.1, 1.11, 80)
     df = pd.DataFrame(

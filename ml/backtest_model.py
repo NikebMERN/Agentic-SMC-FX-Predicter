@@ -9,19 +9,19 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import brier_score_loss, f1_score, precision_score, recall_score
 
+from ml.labels import model_would_trade
 from ml.train_model import MIN_SAMPLES, train_candidate
 from ml.walk_forward import windows_for_dates
-
-ACCEPT_THRESHOLD = 0.6  # P(win) from which a setup counts as accepted by the model
 
 
 def run_walk_forward_backtest(
     records: list[dict],
     *,
     model_type: str = "RANDOM_FOREST",
-    accept_threshold: float = ACCEPT_THRESHOLD,
 ) -> dict:
-    """records: [{date, features: dict, label: 0|1, risk_reward?, weight?}, ...]
+    """records: [{date, features: dict, label: 0|1, risk_reward?, planned_rr?, weight?}, ...]
+    risk_reward is what a win paid; planned_rr (default: the same) is what was known before
+    the trade. A setup counts as accepted when the live system would trade it.
 
     Returns aggregate OOS metrics plus `validated_artifact` — the train_candidate
     result from the best OOS fold (by test F1), falling back to the latest fold.
@@ -42,7 +42,7 @@ def run_walk_forward_backtest(
     # Kept apart from df: "risk_reward" is both a feature and the trade's real payoff.
     features = pd.DataFrame([{c: f.get(c, 0) for c in feature_cols} for f in df["features"]], index=df.index)
 
-    all_y, all_p, all_returns, accepted = [], [], [], 0
+    all_y, all_p, all_returns, all_taken = [], [], [], []
     window_metrics = []
     fold_artifacts: list[tuple[float, dict]] = []
     latest_artifact = None
@@ -75,13 +75,16 @@ def run_walk_forward_backtest(
         proba = cal.predict_proba(X_test)[:, 1]
         preds = (proba >= 0.5).astype(int)
         fold_f1 = float(f1_score(y_test, preds, zero_division=0))
-        accepted += int((proba >= accept_threshold).sum())
         all_y.extend(y_test.tolist())
         all_p.extend(proba.tolist())
         rr_values = test_df.get("risk_reward", pd.Series(1.5, index=test_df.index)).astype(float)
+        planned = test_df["planned_rr"].astype(float) if "planned_rr" in test_df else rr_values
+        styles = test_df["trading_style"] if "trading_style" in test_df else ["intraday"] * len(test_df)
+        taken = [model_would_trade(p, rr, style) for p, rr, style in zip(proba, planned, styles)]
+        all_taken.extend(taken)
         all_returns.extend([
-            (float(rr) if int(label) == 1 else -1.0) if probability >= accept_threshold else 0.0
-            for label, probability, rr in zip(y_test, proba, rr_values)
+            (float(rr) if int(label) == 1 else -1.0) if take else 0.0
+            for label, take, rr in zip(y_test, taken, rr_values)
         ])
         window_metrics.append({
             "test_start": win.test_start.isoformat(),
@@ -104,6 +107,8 @@ def run_walk_forward_backtest(
 
     y_arr = np.array(all_y)
     p_arr = np.array(all_p)
+    taken_arr = np.array(all_taken, dtype=bool)
+    accepted = int(taken_arr.sum())
     preds = (p_arr >= 0.5).astype(int)
     returns = np.array(all_returns, dtype=float)
     traded = returns[returns != 0]
@@ -124,7 +129,7 @@ def run_walk_forward_backtest(
         "rejected_signals": len(all_y) - accepted,
         "win_rate": float(y_arr.mean()),
         # win_rate is every test setup; this one only those the model accepted
-        "accepted_win_rate": float(y_arr[p_arr >= accept_threshold].mean()) if accepted else None,
+        "accepted_win_rate": float(y_arr[taken_arr].mean()) if accepted else None,
         "short_history": short_history,
         "precision": float(precision_score(y_arr, preds, zero_division=0)),
         "recall": float(recall_score(y_arr, preds, zero_division=0)),

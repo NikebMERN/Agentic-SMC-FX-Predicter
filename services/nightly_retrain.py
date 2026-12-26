@@ -191,6 +191,7 @@ def _load_training_records() -> list[dict]:
             if is_shadow and review.shadow_reason != REASON_SIGNAL:
                 base_weight *= 0.35
             rr = float(review.risk_reward_planned or feats.get("risk_reward_planned") or 1.5)
+            planned_rr = rr
             if outcome is not None and outcome.r_multiple is not None:
                 # Use realized |R| as RR proxy for expectancy when available
                 if outcome.meta_label == 1 and outcome.r_multiple > 0:
@@ -204,6 +205,7 @@ def _load_training_records() -> list[dict]:
                 "label": label,
                 "weight": base_weight,
                 "risk_reward": rr,
+                "planned_rr": planned_rr,
                 "is_shadow": is_shadow,
             })
         return records
@@ -515,7 +517,7 @@ def _execute_run(run_id: int, *, run_type: str, pairs: list[str] | None,
                         models_promoted += 1
                     else:
                         notes.append(
-                            f"{name}: candidate #{result['version_id']} not promoted ("
+                            f"{name}: model #{result['version_id']} was trained but is not used, because it did not pass the test ("
                             + "; ".join((result.get("promotion") or {}).get("reasons") or ["gate failed"])
                             + ")"
                         )

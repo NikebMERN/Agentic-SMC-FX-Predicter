@@ -12,7 +12,7 @@ import threading
 
 from db.models import ModelVersion, PredictionReview, SignalOutcome
 from db.session import SessionLocal
-from ml.backtest_model import ACCEPT_THRESHOLD
+from ml.labels import model_would_trade
 from ml.feature_schema import numeric_features
 from ml.model_registry import CHAMPION_STATUSES, load_bundle, normalize_status
 from ml.predict_quality import predict_quality_many
@@ -47,7 +47,7 @@ def _models(db) -> list[ModelVersion]:
 
 
 def _setups(db, model: ModelVersion) -> list[tuple]:
-    """(prediction id, won, R) of finished setups made after the training data, oldest first."""
+    """(prediction id, won, R, planned payoff) of finished setups made after the training data, oldest first."""
     since = model.training_data_end or model.trained_at or model.created_at
     q = (
         db.query(PredictionReview.id, SignalOutcome.meta_label, SignalOutcome.r_multiple,
@@ -69,7 +69,7 @@ def _setups(db, model: ModelVersion) -> list[tuple]:
     for pid, label, r_multiple, planned in reversed(rows):
         won = int(label) == 1
         r = float(r_multiple) if r_multiple is not None else (float(planned or 1.5) if won else -1.0)
-        out.append((pid, won, r))
+        out.append((pid, won, r, float(planned or 1.5)))
     return out
 
 
@@ -100,7 +100,7 @@ def _score_new(db, model: ModelVersion, ids: list[int]) -> bool:
 
 
 def _win_rate(setups: list[tuple]) -> float | None:
-    return sum(won for _, won, _ in setups) / len(setups) if setups else None
+    return sum(s[1] for s in setups) / len(setups) if setups else None
 
 
 def _measure(db, model: ModelVersion) -> dict:
@@ -112,7 +112,7 @@ def _measure(db, model: ModelVersion) -> dict:
         available = False
     known = _scores.get(model.id, {})
     setups = [s for s in setups if s[0] in known] if available else []
-    accepted = [s for s in setups if known[s[0]] >= ACCEPT_THRESHOLD]
+    accepted = [s for s in setups if model_would_trade(known[s[0]], s[3], model.trading_style)]
     try:
         metrics = json.loads(model.metrics_json or "{}")
     except ValueError:
@@ -153,7 +153,6 @@ def live_win_rates() -> dict:
                 del _scores[gone]
             return {
                 "models": [_measure(db, m) for m in models],
-                "accept_threshold": ACCEPT_THRESHOLD,
                 "recent": RECENT,
                 "min_reliable": MIN_RELIABLE,
             }

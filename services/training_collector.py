@@ -10,7 +10,8 @@ left out of accuracy pages, pair performance and comparable history. They are st
 shadow predictions with one of these reasons:
   collector         a BUY/SELL signal the rules accepted (full training weight)
   collector_vetoed  a setup with entry, stop and target that a rule vetoed (reduced weight,
-                    the same as users' own vetoed setups)
+                    the same as users' own vetoed setups). Only with at least the minimum
+                    risk/reward: the model must learn from trades the rules could take.
 """
 from __future__ import annotations
 
@@ -142,6 +143,10 @@ def _classify(result: dict) -> str | None:
         return None  # without a stop and a target it can never be judged
     if is_trade_action(decision.get("action")):
         return REASON_SIGNAL
+    # The rules never trade a target this close, so its result says nothing about real trades.
+    from ml.labels import meets_min_payoff
+    if not meets_min_payoff(decision.get("risk_reward"), STYLE):
+        return None
     return REASON_VETOED if _shadow_context(result, decision)[0] else None
 
 
